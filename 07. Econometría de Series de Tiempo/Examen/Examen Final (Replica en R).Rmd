@@ -1,0 +1,594 @@
+---
+title: "Examen Final - Econometría de Series de Tiempo (UNLP)"
+subtitle: "Réplica en R del `Examen Final.R` y contraste con `Examen Final (R).pdf`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>",
+                      fig.align = "center", fig.width = 8, fig.height = 4)
+options(digits = 5, scipen = 999)
+suppressPackageStartupMessages({
+  library(openxlsx); library(zoo); library(urca); library(forecast); library(vars)
+  library(lmtest); library(tseries); library(strucchange); library(gets)
+  library(rugarch); library(aTSA); library(moments); library(knitr)
+})
+# El .Rmd vive en "Examen/"; los datos, en "Examen/Datos/"
+dir_datos <- if (dir.exists("Datos")) "Datos" else "."
+```
+
+```{css, echo=FALSE}
+.disc {border-left: 6px solid #c0392b; background: #fdecea; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.disc::before {content: "⚠ ERROR / DISCREPANCIA"; display: block; font-weight: bold; color: #c0392b; margin-bottom: 4px;}
+.bug {border-left: 6px solid #8e1b10; background: #f9d6d2; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.bug::before {content: "⛔ ERROR EN EL CÓDIGO (.R) QUE SE TRASLADA AL PDF"; display: block; font-weight: bold; color: #8e1b10; margin-bottom: 4px;}
+.ok {border-left: 6px solid #27ae60; background: #eafaf1; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.ok::before {content: "✔ COINCIDE CON EL PDF"; display: block; font-weight: bold; color: #27ae60; margin-bottom: 2px;}
+.nota {border-left: 6px solid #2980b9; background: #eaf2f8; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.nota::before {content: "ℹ NOTA"; display: block; font-weight: bold; color: #2980b9; margin-bottom: 2px;}
+```
+
+::: nota
+**Cómo leer este documento.** Cada bloque de código replica en R una sección de `Examen Final.R` (el código que acompaña a la resolución). Las cifras de `Examen Final (R).pdf` (la resolución, de 7 páginas) están cargadas a mano en las tablas de comparación; la columna **Marca** muestra ⚠ cuando la réplica se aparta del PDF más allá del redondeo. Los recuadros **rojos** señalan errores o discrepancias del *texto*, las *cifras* o el *procedimiento*; los **granate**, errores del código `.R` que además contaminan el PDF; los **verdes**, coincidencias; los **azules**, notas. Al final hay un cuadro-resumen. El enunciado es `Examen Final (P).pdf` (2 preguntas, 100 puntos).
+
+**Datos.** `base1.xlsx` (IPMP e ITCRM mensuales, ene-2002 a sep-2019, 213 observaciones) y `base2.xlsx` (DJIA diario, 4.967 observaciones, 03-01-2000 a 30-09-2019). El `.R` original descarga el DJIA de Yahoo Finance (`get.hist.quote`, *AdjClose*); aquí se usa `base2.xlsx`, que viene del enunciado (FRED), por lo que las cifras de la Pregunta 2 pueden diferir levemente del PDF.
+:::
+
+```{r helpers}
+registro <- data.frame(Lugar = character(), Tipo = character(), Detalle = character(), stringsAsFactors = FALSE)
+reg <- function(lugar, tipo, detalle) registro[nrow(registro) + 1, ] <<- c(lugar, tipo, detalle)
+
+# Comparación numérica R vs PDF
+cmp <- function(nombre, r, pdf, tol, dig = 3)
+  data.frame(Concepto = nombre, R = round(r, dig), PDF = pdf, Dif = round(r - pdf, dig),
+             Marca = ifelse(abs(r - pdf) > tol, "⚠", "✔"), check.names = FALSE, row.names = NULL)
+
+# Estrellas (* 10%, ** 5%, *** 1%) a partir del estadístico y los valores críticos (cola izquierda o derecha)
+stars_cv <- function(stat, cv, izq = TRUE) {
+  cv <- unlist(cv)  # c(`1pct`, `5pct`, `10pct`)
+  hit <- if (izq) stat < cv else stat > cv
+  if (hit["1pct"]) "***" else if (hit["5pct"]) "**" else if (hit["10pct"]) "*" else ""
+}
+```
+
+# Pregunta 1: El tipo de cambio real y los precios de las materias primas
+
+```{r datos1}
+base1 <- read.xlsx(file.path(dir_datos, "base1.xlsx"))
+cat("Observaciones:", nrow(base1), "· variables:", paste(names(base1), collapse = ", "), "\n")
+
+# --- tal como en el .R: ts() de los niveles con start = c(2002, 2) ---
+logIPMP_s  <- ts(log(base1$IPMP),  frequency = 12, start = c(2002, 2))
+logITCRM_s <- ts(log(base1$ITCRM), frequency = 12, start = c(2002, 2))
+# --- fechado correcto: 213 observaciones desde enero de 2002 ---
+logIPMP  <- ts(log(base1$IPMP),  frequency = 12, start = c(2002, 1))
+logITCRM <- ts(log(base1$ITCRM), frequency = 12, start = c(2002, 1))
+d_logIPMP  <- diff(logIPMP)  * 100
+d_logITCRM <- diff(logITCRM) * 100
+cat("Fin de logIPMP según el .R:", format(as.yearmon(time(logIPMP_s)[length(logIPMP_s)])),
+    "| fin correcto:", format(as.yearmon(time(logIPMP)[length(logIPMP)])), "\n")
+cat("Primera y última observación de d_logIPMP:", format(as.yearmon(time(d_logIPMP)[c(1, length(d_logIPMP))])), "\n")
+```
+
+::: disc
+**ERROR de fechado en el `.R` (Figuras 1 y 5).** `base1` tiene 213 observaciones que empiezan en **enero de 2002**, pero el `.R` hace `ts(logIPMP, frequency = 12, start = c(2002, 2))`: los **niveles quedan desplazados un mes** (terminan en octubre de 2019 en lugar de septiembre). Las primeras diferencias se vuelven a declarar con `start = c(2002, 2)`, que sí es correcto (la primera diferencia es la de febrero), así que la Figura 2 y la estimación VAR no se ven afectadas; sí lo están los ejes de las Figuras 1 y 5 (corrimiento de un mes, imperceptible a simple vista). Como los niveles se usan sólo para graficar y para Johansen (que no depende de las fechas), no cambia ningún resultado numérico.
+:::
+
+```{r reg1}
+reg("Pregunta 1 (a), Figuras 1 y 5", "Código", "ts() de los niveles con start = c(2002,2); la serie arranca en enero 2002 (queda corrida un mes).")
+```
+
+## Inciso (a): gráficos y orden de integración
+
+```{r fig12, fig.height=4.2}
+par(mfrow = c(1, 2))
+plot(logIPMP,  main = "Logaritmo del IPMP",  ylab = "logIPMP",  xlab = "Tiempo", col = "red")
+plot(logITCRM, main = "Logaritmo del ITCRM", ylab = "logITCRM", xlab = "Tiempo", col = "red")
+plot(d_logIPMP,  main = "Primera Diferencia del Logaritmo del IPMP",  ylab = "d_logIPMP",  xlab = "Tiempo", col = "blue")
+plot(d_logITCRM, main = "Primera Diferencia del Logaritmo del ITCRM", ylab = "d_logITCRM", xlab = "Tiempo", col = "blue")
+par(mfrow = c(1, 1))
+```
+
+::: ok
+Las Figuras 1 y 2 del PDF se reproducen: tendencia positiva (IPMP) y negativa (ITCRM) en niveles y series sin tendencia en diferencias. El PDF presenta las diferencias como `diff(log) * 100` (puntos porcentuales), igual que el `.R`.
+:::
+
+```{r tests, results='hide'}
+# Specs como en el .R: niveles con tendencia (ADF "trend", PP "trend", KPSS "tau"); diferencias con constante
+tests <- function(x, niv) {
+  adf <- if (niv) ur.df(x, type = "trend", selectlags = "BIC") else ur.df(x, type = "drift", selectlags = "BIC")
+  adf <- summary(adf)
+  pp_a <- if (niv) ur.pp(x, type = "Z-alpha", model = "trend",    lags = "short") else ur.pp(x, type = "Z-alpha", model = "constant", lags = "short")
+  pp_t <- if (niv) ur.pp(x, type = "Z-tau",   model = "trend",    lags = "short") else ur.pp(x, type = "Z-tau",   model = "constant", lags = "short")
+  kp <- if (niv) ur.kpss(x, type = "tau", lags = "short") else ur.kpss(x, type = "mu", lags = "short")
+  # Valores críticos de Fuller (1976) para el estadístico Z-alpha (rho), n = 250 (urca no los imprime)
+  cv_za <- if (niv) c(`1pct` = -29.4, `5pct` = -21.7, `10pct` = -18.3) else c(`1pct` = -20.7, `5pct` = -14.1, `10pct` = -11.3)
+  row <- if (niv) "tau3" else "tau2"
+  list(adf = adf@teststat[1, 1], adf_cv = adf@cval[row, ],
+       ppa = pp_a@teststat, ppa_cv = cv_za,
+       ppt = pp_t@teststat, ppt_cv = pp_t@cval[1, ],
+       kpss = kp@teststat, kpss_cv = c(`1pct` = kp@cval[1, "1pct"], `5pct` = kp@cval[1, "5pct"], `10pct` = kp@cval[1, "10pct"]))
+}
+tt <- list(logIPMP = tests(logIPMP, TRUE), logITCRM = tests(logITCRM, TRUE),
+           d_logIPMP = tests(d_logIPMP, FALSE), d_logITCRM = tests(d_logITCRM, FALSE))
+```
+
+```{r tabla1}
+f2 <- function(x) formatC(x, format = "f", digits = 2, decimal.mark = ",")
+pdf1 <- data.frame(Serie = names(tt),
+  `ADF PDF` = c("-2,16", "-2,67", "-8,12***", "-10,18***"),
+  `PP PDF`  = c("-7,32***", "-21,79***", "-164,85***", "-100,28***"),
+  `KPSS PDF`= c("0,83***", "0,36***", "0,25", "0,14"), check.names = FALSE)
+r1 <- data.frame(Serie = names(tt),
+  `ADF R`  = sapply(tt, function(z) paste0(f2(z$adf), stars_cv(z$adf, z$adf_cv))),
+  `PP (Z-alpha) R`  = sapply(tt, function(z) paste0(f2(z$ppa), stars_cv(z$ppa, z$ppa_cv))),
+  `PP (Z-tau) R`    = sapply(tt, function(z) paste0(f2(z$ppt), stars_cv(z$ppt, z$ppt_cv))),
+  `KPSS R` = sapply(tt, function(z) paste0(f2(z$kpss), stars_cv(z$kpss, z$kpss_cv, izq = FALSE))),
+  check.names = FALSE, row.names = NULL)
+tabla1 <- cbind(r1, pdf1[, -1])
+kable(tabla1[, c(1, 2, 6, 3, 4, 7, 5, 8)], row.names = FALSE,
+      caption = "Tabla 1. ADF, PP y KPSS: réplica (con estrellas calculadas con los valores críticos) vs. PDF (* 10%, ** 5%, *** 1%). Para PP se reportan Z-alpha (el que usa el `.R` por defecto) y Z-tau.")
+```
+
+::: ok
+Los **estadísticos** de la Tabla 1 se reproducen exactamente (ADF −2,16 / −2,67 / −8,12 / −10,18; PP-Z-alpha −7,32 / −21,79 / −164,85 / −100,28; KPSS 0,83 / 0,36 / 0,25 / 0,14). El orden de integración (series I(1)) y la conclusión con ADF y KPSS son correctos.
+:::
+
+::: bug
+**ERROR en la lectura del test PP de niveles (Tabla 1, comentario del `.R` y nota al pie 1 del PDF).** El `.R` (`ur.pp(..., lags = "short")`, que usa por defecto el estadístico **Z-alpha**) comenta *"Se rechaza la hipótesis nula -----> Estacionaria"* para los **niveles**, y el PDF marca `-7,32***` y `-21,79***` y afirma en la nota 1 que *"sólo el test PP contradice estos resultados"*. Pero `urca` no imprime valores críticos para Z-alpha y ese estadístico debe compararse con los de la distribución de $T(\hat\rho-1)$ (con tendencia, $n\approx 250$: −29,4 al 1%, −21,7 al 5%, −18,3 al 10%):
+
+* **logIPMP:** −7,32 (Z-alpha) y −2,04 (Z-tau) **no rechazan** ni al 10%: **PP coincide con ADF y KPSS** (raíz unitaria); el `***` del PDF es incorrecto.
+* **logITCRM:** −21,79 (Z-alpha) y −3,53 (Z-tau) rechazan **sólo al 5%**, no al 1% como indica el PDF. Aquí sí PP contradice a ADF (−2,67, no rechaza) y a KPSS (rechaza la estacionariedad): la nota 1 del PDF es correcta sólo para esta serie y con un nivel de significatividad del 5%, no del 1%.
+
+En las diferencias, PP rechaza con holgura (−164,85 y −100,28). La conclusión de que ambas series son I(1) se mantiene (ADF y KPSS en ambas; PP en el IPMP).
+:::
+
+::: disc
+**Detalle de la leyenda de la Tabla 1 (PDF).** Dice *"Se rechaza H0 con un nivel de significatividad de: \*\*\* 10%, \*\* 5%, \* 1%"*: la correspondencia está invertida; la convención correcta (y la que se usa en el resto del PDF, p. ej. Tabla 2) es \*\*\* = 1%, \*\* = 5%, \* = 10%. Además, el encabezado de ADF/PP dice "$H_0$: no estacionariedad" (correcto: raíz unitaria) y el de KPSS "$H_0$: estacionariedad" (correcto), pero el PDF dice en el texto que el KPSS es "en torno a una tendencia determinística" sólo para los niveles; para las diferencias se usa constante (`type = "mu"`), lo cual es consistente con el `.R`.
+:::
+
+::: nota
+`ur.df(..., selectlags = "BIC")` con el argumento `lags` por defecto (= 1) sólo elige entre 0 y 1 rezagos; el texto del PDF/`.R` ("el número de rezagos que surge del criterio de Schwarz") sugiere una búsqueda más amplia. No altera la conclusión.
+:::
+
+```{r reg2}
+reg("Pregunta 1 (a), Tabla 1 y nota 1", "Código → PDF", "PP de niveles marcado *** (-7,32 y -21,79): logIPMP no rechaza (cv 10% de Z-alpha ≈ -18,3); logITCRM rechaza sólo al 5%, no al 1%.")
+reg("Pregunta 1 (a), Tabla 1 (leyenda)", "Texto", "Leyenda con la correspondencia estrellas/niveles invertida (*** 10%, * 1%).")
+```
+
+## Inciso (b): mejor modelo ARMA para cada serie estacionaria
+
+```{r acf, fig.height=6}
+par(mfrow = c(2, 2))
+acf(coredata(d_logIPMP),  main = "ACF de d_logIPMP");  pacf(coredata(d_logIPMP),  main = "PACF de d_logIPMP")
+acf(coredata(d_logITCRM), main = "ACF de d_logITCRM"); pacf(coredata(d_logITCRM), main = "PACF de d_logITCRM")
+par(mfrow = c(1, 1))
+```
+
+::: disc
+**Descripción de la Figura 3 (PDF).** El texto dice que "ambas funciones decrecen sin llegar a anularse". En el IPMP la ACF cae por debajo de las bandas a partir del rezago 3 y la PACF sólo tiene un pico significativo en el rezago 1 (es el patrón de un AR(1), como se concluye después). En el ITCRM la ACF tiene un único pico claro en el rezago 1 (a lo sumo en el 2) y la PACF decae: patrón de un MA(1). Es decir, la descripción literal no coincide con lo que se ve, aunque los modelos finalmente elegidos sí son los sugeridos por los correlogramas.
+:::
+
+```{r reg3, include=FALSE}
+reg("Pregunta 1 (b), Figura 3", "Texto", "'ACF y PACF decrecen sin anularse' no describe los correlogramas: ACF/PACF se anulan rápido (AR(1) en IPMP; MA(1) en ITCRM).")
+```
+
+```{r arma_ipmp}
+cat("auto.arima (AIC):", as.character(auto.arima(d_logIPMP, ic = "aic")), "\n")
+cat("auto.arima (BIC):", as.character(auto.arima(d_logIPMP, ic = "bic")), "\n\n")
+ords <- list(c(1,0,0), c(2,0,0), c(1,0,1), c(2,0,1), c(2,0,2))
+sel <- function(x, ords, extra = NULL) {
+  f <- function(o, seas = NULL) {
+    m <- if (is.null(seas)) arima(x, order = o) else arima(x, order = o, seasonal = list(order = seas, period = 12))
+    data.frame(Modelo = if (is.null(seas)) sprintf("ARMA(%d,%d)", o[1], o[3]) else sprintf("ARMA(%d,%d)(%d,%d)[12]", o[1], o[3], seas[1], seas[3]),
+               AIC = AIC(m), BIC = BIC(m), `p Box-Pierce (12)` = Box.test(m$residuals, lag = 12, type = "Box-Pierce")$p.value,
+               check.names = FALSE)
+  }
+  out <- do.call(rbind, lapply(ords, f))
+  if (!is.null(extra)) out <- rbind(out, f(extra$o, extra$s))
+  out
+}
+kable(sel(d_logIPMP, ords), digits = 3, caption = "d_logIPMP: candidatos (como en el .R; arima() incluye constante)")
+```
+
+```{r arma_itcrm}
+cat("auto.arima (AIC):", as.character(auto.arima(d_logITCRM, ic = "aic")), "\n")
+cat("auto.arima (BIC):", as.character(auto.arima(d_logITCRM, ic = "bic")), "\n\n")
+m_sar <- arima(d_logITCRM, order = c(0,0,1), seasonal = list(order = c(1,0,0), period = 12))
+m_ma1 <- arima(d_logITCRM, order = c(0,0,1))
+print(m_sar)
+tab_it <- rbind(sel(d_logITCRM, list(c(1,0,1), c(0,0,2), c(1,0,2), c(2,0,2)), extra = list(o = c(0,0,1), s = c(1,0,0))),
+                data.frame(Modelo = "ARMA(0,1) puro", AIC = AIC(m_ma1), BIC = BIC(m_ma1),
+                           `p Box-Pierce (12)` = Box.test(m_ma1$residuals, lag = 12, type = "Box-Pierce")$p.value, check.names = FALSE))
+kable(tab_it, digits = 3, caption = "d_logITCRM: candidatos del .R, más el modelo elegido por el PDF y el MA(1) puro")
+```
+
+::: bug
+**ERROR en el `.R` (código inválido) y en la selección del ARMA del ITCRM.**
+
+1. La línea `arima(d_logITCRM, order = c(0, 0, 1)(1, 0, 0)[12])` **no es sintaxis válida** de R (la parte estacional va en `seasonal = list(order = c(1,0,0), period = 12)`); el `.R` no corre tal cual en ese punto. Aquí se estima correctamente.
+2. El PDF dice que se eligió el modelo "más parsimonioso que tenga residuos ruido blanco **y que minimice algún criterio de información**". El ARMA(0,1)(1,0)[12] elegido **no** es el de menor AIC/BIC entre los candidatos: el **ARMA(1,1)** tiene AIC y BIC más bajos (y también residuos ruido blanco), y el **MA(1) puro tiene el menor AIC y el menor BIC** de todos los candidatos (el término estacional `sar1` $=-0{,}02$, error estándar $0{,}09$, **no es significativo**). El modelo ARMA(0,1)(1,0)[12] sólo es el que devuelve `auto.arima`; el comentario del `.R` ("menor AIC") es incorrecto y justificar un componente estacional anual en una serie con ACF/PACF sin picos en el rezago 12 no tiene respaldo. Es más parsimonioso un **MA(1)**.
+3. Para el IPMP, `auto.arima` con criterio AIC devuelve AR(2) (AIC 1253,75) y con BIC, AR(1) (AIC 1253,28): el AR(1) tiene *menor* AIC que el AR(2) incluso con `auto.arima`, porque la búsqueda *stepwise* usa aproximaciones. La elección final (AR(1)) es correcta, pero la frase del `.R` "AIC y BIC dan ARMA(2,0) y ARMA(1,0)" refleja un artefacto de la búsqueda y no una discrepancia real entre criterios.
+:::
+
+::: nota
+`Box.test(..., lag = 12, type = "Box-Pierce")` se aplica sin ajustar los grados de libertad por los parámetros estimados (`fitdf`); con `fitdf = p + q` los p-valores serían algo menores, sin cambiar las conclusiones (residuos ruido blanco en todos los candidatos).
+:::
+
+```{r reg4, include=FALSE}
+reg("Pregunta 1 (b), ITCRM", "Código", "arima(..., order = c(0,0,1)(1,0,0)[12]) es sintaxis inválida en R.")
+reg("Pregunta 1 (b), ITCRM", "Texto/procedimiento", "El ARMA(0,1)(1,0)[12] no minimiza AIC/BIC entre los candidatos (ARMA(1,1) y MA(1) puro tienen AIC/BIC menores) y sar1 no es significativo.")
+reg("Pregunta 1 (b), IPMP", "Código (comentario)", "'auto.arima AIC da AR(2)': el AR(1) tiene menor AIC que el AR(2) (artefacto de la búsqueda stepwise).")
+```
+
+```{r fig4, fig.height=3.8}
+arma_ipmp <- arima(d_logIPMP, order = c(1, 0, 0))
+par(mfrow = c(1, 2))
+plot(arma_ipmp$residuals, main = "Residuos d_logIPMP - ARMA(1,0)", ylab = "Residuos", xlab = "Tiempo", col = "red"); abline(h = 0, col = "blue")
+plot(m_sar$residuals, main = "Residuos d_logITCRM - ARMA(0,1)(1,0)[12]", ylab = "Residuos", xlab = "Tiempo", col = "red"); abline(h = 0, col = "blue")
+par(mfrow = c(1, 1))
+```
+
+::: ok
+La Figura 4 se reproduce (residuos centrados en cero sin patrón visible).
+:::
+
+## Inciso (c; en el enunciado, inciso (d)): VAR y causalidad de Granger
+
+```{r var}
+y <- cbind(d_logIPMP, d_logITCRM)
+print(VARselect(y, lag.max = 12, type = "both")$selection)
+var1 <- VAR(y, p = 1, type = "const")
+s1 <- summary(var1)
+e1 <- s1$varresult$d_logIPMP; e2 <- s1$varresult$d_logITCRM
+co1 <- coef(e1); co2 <- coef(e2)
+print(s1$varresult)
+```
+
+```{r tabla2}
+pdf_t2 <- data.frame(Variable = rep(c("d_logIPMP(t-1)", "d_logITCRM(t-1)", "constante"), 2), Ecuacion = rep(c("(1) IPMP", "(2) ITCRM"), each = 3),
+  PDF_coef = c(.246, .125, .248, -.046, .431, -.032), PDF_ee = c(.067, .082, .319, .047, .058, .225))
+r_t2 <- data.frame(R_coef = c(co1[, 1], co2[, 1]), R_ee = c(co1[, 2], co2[, 2]))
+tt2 <- cbind(pdf_t2, r_t2)
+tt2$Marca <- ifelse(abs(tt2$R_coef - tt2$PDF_coef) > .0015 | abs(tt2$R_ee - tt2$PDF_ee) > .0015, "⚠", "✔")
+kable(tt2, digits = 3, row.names = FALSE, caption = "Tabla 2: VAR(1) réplica vs PDF")
+cat("N =", var1$obs, "(PDF 211) · R² =", round(c(s1$varresult$d_logIPMP$r.squared, s1$varresult$d_logITCRM$r.squared), 3), "(PDF 0,073 y 0,212)\n")
+```
+
+::: ok
+La **Tabla 2** (coeficientes, errores estándar, $N = 211$ y $R^2$) se reproduce exactamente. La lectura del PDF (el IPMP rezagado no afecta al ITCRM; hay persistencia en ambas series) es consistente con los resultados.
+:::
+
+```{r diag}
+serial.test(var1, lags.pt = 2, type = "PT.asymptotic")
+normality.test(var1, multivariate.only = TRUE)$JB
+fir <- irf(var1, n.ahead = 10, ortho = TRUE, runs = 1000, seed = 12345)
+plot(fir)
+```
+
+::: disc
+**Diagnóstico del VAR (`.R`, no se reporta en el PDF).** El `.R` comenta, tras `serial.test(var1, lags.pt = 2, type = "PT.asymptotic")`, *"No se rechaza la hipótesis nula (al 10%) -----> Ausencia de autocorrelación"*. El p-valor es **0,044**: se **rechaza** la ausencia de autocorrelación al 5% (y, por supuesto, al 10%). Con el criterio de AIC/FPE se habría elegido $p = 2$ (HQ y SC eligen $p = 1$); la autocorrelación residual remanente sugiere probar un VAR(2). Como el PDF no informa ni el test ni el criterio de selección ("siguiendo los criterios de información que suelen utilizarse"), el texto hubiera ganado en claridad indicando que AIC/FPE y SC/HQ discrepan. La normalidad multivariada se rechaza (JB $=1244$), cosa que el `.R` reconoce.
+:::
+
+::: nota
+El enunciado pide evaluar el impacto de las variaciones del IPMP sobre el tipo de cambio real; el PDF lo hace con los coeficientes del VAR (Tabla 2), y el `.R` además calcula funciones de impulso-respuesta ortogonalizadas (`irf`), pero **no se presentan en el PDF**. Su orden de Cholesky (IPMP primero) es defendible (el IPMP es exógeno para una economía pequeña) y la correlación residual es 0,03, así que el ordenamiento es irrelevante.
+:::
+
+```{r granger}
+g1 <- grangertest(d_logIPMP ~ d_logITCRM, order = 1)   # ¿ITCRM causa IPMP?  (Ecuación 1 del PDF)
+g2 <- grangertest(d_logITCRM ~ d_logIPMP, order = 1)   # ¿IPMP causa ITCRM?  (Ecuación 2 del PDF)
+tg <- data.frame(Ecuacion = c("(1) d_logIPMP ~ rezago d_logITCRM", "(2) d_logITCRM ~ rezago d_logIPMP"),
+                 `p-valor R` = c(g1$`Pr(>F)`[2], g2$`Pr(>F)`[2]), `p-valor PDF` = c(.126, .336), check.names = FALSE)
+kable(tg, digits = 3, caption = "Tabla 3: causalidad de Granger")
+```
+
+::: ok
+Los p-valores de la **Tabla 3** (0,126 y 0,336) coinciden: **no hay causalidad en sentido de Granger** en ningún sentido.
+:::
+
+::: disc
+**Etiquetado de la Tabla 3 (PDF).** La columna "Ecuación (1)" (p $=0{,}126$) contrasta que el **ITCRM no causa a Granger al IPMP**, y la "Ecuación (2)" (p $=0{,}336$), que el **IPMP no causa al ITCRM**. Como la pregunta del enunciado es el efecto del IPMP sobre el ITCRM, el contraste relevante es el 0,336 (segunda columna). El PDF no aclara qué hipótesis nula contrasta cada columna. Además, `vars::causality()` (que usa el VAR completo) da 0,1253 y 0,3356, es decir, prácticamente lo mismo.
+:::
+
+```{r reg5, include=FALSE}
+reg("Pregunta 1 (c), diagnóstico (.R)", "Código (comentario)", "Test de autocorrelación del VAR (Portmanteau, p = 0,044) se interpreta como 'no se rechaza': se rechaza al 5%.")
+reg("Pregunta 1 (c), selección de rezagos", "Texto", "'Siguiendo los criterios de información' sin aclarar que AIC/FPE eligen p = 2 y HQ/SC p = 1.")
+reg("Pregunta 1 (c), Tabla 3", "Texto", "No se aclara la H0 de cada columna (Ecuación 1: ITCRM no causa IPMP; Ecuación 2: IPMP no causa ITCRM).")
+reg("Pregunta 1 (c)", "Texto/numeración", "El enunciado tiene incisos (a), (b), (d), (e) (falta el (c)); el PDF los renumera (a)-(d).")
+```
+
+## Inciso (d; en el enunciado, inciso (e)): cointegración
+
+```{r fig5, fig.height=4.5}
+par(mar = c(2, 4, 1, 4))
+plot(logIPMP, main = "", ylab = "", xlab = "", type = "l", lwd = 2)
+axis(side = 2, at = pretty(range(logIPMP)))
+par(new = TRUE)
+plot(logITCRM, main = "", ylab = "", xlab = "", type = "l", lwd = 2, col = "red", axes = FALSE)
+axis(side = 4, at = pretty(range(logITCRM)))
+legend("topleft", c("log IPMP (eje izq.)", "log ITCRM (eje der.)"), col = c("black", "red"), lwd = 2, bty = "n")
+```
+
+::: nota
+La Figura 5 se reproduce (el PDF no incluye leyenda; aquí se agrega). Como el gráfico usa dos ejes distintos, la comparación visual de niveles es engañosa; es preferible leer los tests.
+:::
+
+```{r joh}
+x <- cbind(logIPMP, logITCRM)
+print(VARselect(x, lag.max = 8, type = "const")$selection)
+joh <- function(ecdet, type) { j <- ca.jo(x, type = type, ecdet = ecdet, K = 2)
+  data.frame(`Espacio` = ecdet, Test = type, H0 = c("r = 0", "r <= 1"),
+             Estadistico = rev(j@teststat), `cv 10%` = rev(j@cval[, 1]), `cv 5%` = rev(j@cval[, 2]), `cv 1%` = rev(j@cval[, 3]), check.names = FALSE) }
+tj <- rbind(joh("const", "trace"), joh("const", "eigen"), joh("trend", "trace"), joh("trend", "eigen"))
+tj$Decision <- ifelse(tj$Estadistico > tj$`cv 10%`, "Rechaza (10%)", "No rechaza")
+kable(tj, digits = 3, row.names = FALSE, caption = "Johansen (K = 2): ninguna especificación rechaza r = 0")
+```
+
+::: ok
+**No hay cointegración**: con constante o con tendencia en el espacio de cointegración, y con los tests de traza y de máximo autovalor, no se rechaza $r = 0$ (ni siquiera al 10%). Es la conclusión del PDF, y por lo tanto **no corresponde estimar un VEC** (el PDF no lo estima, correctamente).
+:::
+
+::: disc
+**Falta de respaldo numérico (PDF/`.R`).** El PDF afirma que no se rechaza $H_0$ "tanto en el test de traza como en el del máximo autovalor" pero **no presenta ni los estadísticos ni los valores críticos**, ni justifica el rezago $K = 2$ (el `.R` lo fija sin selección previa; sobre los niveles, SC y HQ eligen $p = 2$ y AIC/FPE $p = 3$, de modo que $K = 2$ es defendible pero no se argumenta). Además, el enunciado pide "evaluar la presencia de una relación de cointegración": no se contrasta, por ejemplo, con Engle-Granger. La tabla anterior completa lo que falta.
+:::
+
+```{r reg6, include=FALSE}
+reg("Pregunta 1 (d), cointegración", "Texto", "No se informan estadísticos ni valores críticos de Johansen ni se justifica K = 2.")
+```
+
+# Pregunta 2: Modelos de volatilidad
+
+```{r datos2}
+b2 <- read.xlsx(file.path(dir_datos, "base2.xlsx"))
+# base2.xlsx mezcla fechas de Excel (con día y mes intercambiados cuando el día <= 12) y texto "mm-dd-aa"
+arreglar_fecha <- function(s) {
+  if (grepl("^[0-9]+$", s)) {
+    d <- as.Date(as.numeric(s), origin = "1899-12-30")
+    if (as.integer(format(d, "%d")) <= 12) d <- as.Date(sprintf("%s-%s-%s", format(d, "%Y"), format(d, "%d"), format(d, "%m")))
+    d
+  } else as.Date(s, format = "%m-%d-%y")
+}
+fechas <- do.call(c, lapply(b2$`Período`, arreglar_fecha))
+DJIA <- zoo(b2$DJIA, fechas); DJIA <- DJIA[order(index(DJIA))]
+stopifnot(!anyDuplicated(index(DJIA)), all(format(index(DJIA), "%u") %in% 1:5))
+rt <- diff(log(DJIA))
+cat("DJIA:", format(range(index(DJIA))), "· obs:", length(DJIA), "· retornos:", length(rt), "\n")
+```
+
+::: nota
+**Limpieza de `base2.xlsx`.** La columna de fechas del Excel está dañada: una parte son números seriales de Excel con día y mes intercambiados (cuando el día es $\le 12$, p. ej. 43808 = "09-dic-2019" es en realidad el 12-sep-2019) y otra parte es texto `mm-dd-aa`. Se reconstruyen las fechas y se verifica que son únicas, laborables y cubren 03-01-2000 a 30-09-2019. Los precios (columna DJIA) no están afectados.
+:::
+
+## Inciso (a): retornos, estacionariedad y cambio estructural
+
+```{r fig6, fig.height=4.2}
+par(mfrow = c(1, 2))
+plot(DJIA, main = "Dow Jones Industrial Average", ylab = "DJIA", xlab = "Tiempo", col = "red")
+plot(rt, main = "Retornos Diarios del DJIA", ylab = "Retornos", xlab = "Tiempo", col = "blue")
+par(mfrow = c(1, 1))
+```
+
+```{r est2}
+a <- summary(ur.df(coredata(rt), type = "drift", selectlags = "BIC"))
+cat("ADF  :", round(a@teststat[1, 1], 2), " (cv 1%:", a@cval["tau2", "1pct"], ")\n")
+cat("PP   :", round(ur.pp(coredata(rt), type = "Z-tau", model = "constant", lags = "short")@teststat, 2), "\n")
+cat("KPSS :", round(ur.kpss(coredata(rt), type = "mu", lags = "short")@teststat, 3), " (cv 10%: 0.347)\n")
+cat("Resumen: ", round(mean(rt) * 100, 4), "% media diaria; desvío ", round(sd(rt) * 100, 3), "%; asimetría ", round(skewness(rt), 3), "; curtosis ", round(kurtosis(rt), 2), "\n")
+```
+
+::: ok
+$r_t$ es estacionaria (ADF y PP rechazan la raíz unitaria; KPSS no rechaza estacionariedad), como dice el PDF, y se observa el agrupamiento de volatilidad (2008). Las Figuras 6 se reproducen.
+:::
+
+::: disc
+**Enunciado vs. PDF.** El enunciado dice *"hasta 31/09/2019"* (el 31 de septiembre no existe); el PDF corrige a 30/09/2019. El PDF **no caracteriza** la serie de retornos más allá de "es estacionaria" (el enunciado pide "caracterizar y describir"): no reporta media, desvío, asimetría ni curtosis (ver el resumen de arriba: curtosis ≈ 11, fuertes colas pesadas), que son justamente lo que motiva los modelos GARCH.
+:::
+
+### Cambio estructural: IIS, SIS, TIS y contrastes de Chow
+
+```{r isat}
+# isat() sobre ~5.000 observaciones tarda mucho (IIS ~20 min; SIS/TIS/super/ultra bastante más): los resultados
+# (sólo los nombres de los indicadores retenidos) se guardan en Datos/isat_<método>.rds; si no existen, se calculan.
+cfg <- list(IIS = c(TRUE, FALSE, FALSE, 0.000201329), SIS = c(FALSE, TRUE, FALSE, 0.000201329), TIS = c(FALSE, FALSE, TRUE, 0.000201329),
+            SUPER = c(TRUE, TRUE, FALSE, 0.000100665), ULTRA = c(TRUE, TRUE, TRUE, 0.000067110))
+isat_res <- list()
+for (nm in names(cfg)) {
+  f <- file.path(dir_datos, paste0("isat_", nm, ".rds"))
+  if (file.exists(f)) {
+    isat_res[[nm]] <- readRDS(f)
+  } else if (Sys.getenv("SKIP_ISAT") != "1") {
+    z <- cfg[[nm]]
+    r <- isat(rt, iis = z[1] == 1, sis = z[2] == 1, tis = z[3] == 1, t.pval = z[4], plot = FALSE)
+    isat_res[[nm]] <- list(ISnames = r$ISnames); saveRDS(isat_res[[nm]], f)
+  }
+}
+for (n in names(isat_res)) {
+  cat("\n", n, ": ", length(isat_res[[n]]$ISnames), " indicadores retenidos\n", sep = "")
+  if (length(isat_res[[n]]$ISnames)) print(head(isat_res[[n]]$ISnames, 25))
+}
+```
+
+```{r chow}
+n <- length(rt); k <- which(index(rt) == as.Date("2008-10-10"))
+r <- coredata(rt)
+# Chow en fecha conocida (2008-10-10), sobre la media y sobre la varianza (r^2)
+ch_m <- sctest(r ~ 1,   type = "Chow", point = k)
+ch_v <- sctest(r^2 ~ 1, type = "Chow", point = k)
+# QLR / sup-F (Quandt-Andrews): fecha de quiebre desconocida (recorte 15%)
+fs_m <- Fstats(r ~ 1,   from = 0.15, to = 0.85)
+fs_v <- Fstats(r^2 ~ 1, from = 0.15, to = 0.85)
+qlr <- data.frame(Contraste = c("Chow 10-oct-2008 (media)", "Chow 10-oct-2008 (varianza, r^2)", "QLR/sup-F (media)", "QLR/sup-F (varianza, r^2)"),
+  Estadistico = c(ch_m$statistic, ch_v$statistic, sctest(fs_m, type = "supF")$statistic, sctest(fs_v, type = "supF")$statistic),
+  `p-valor` = c(ch_m$p.value, ch_v$p.value, sctest(fs_m, type = "supF")$p.value, sctest(fs_v, type = "supF")$p.value),
+  `Fecha del máximo` = c("10-oct-2008", "10-oct-2008", format(index(rt)[fs_m$breakpoint]), format(index(rt)[fs_v$breakpoint])), check.names = FALSE)
+kable(qlr, digits = 4, caption = "Contrastes de cambio estructural (modelo con constante)")
+```
+
+::: disc
+**ERROR de procedimiento: no se hace ningún contraste de Chow, y el que corresponde no respalda la fecha propuesta.** El enunciado pide "contrastar por la presencia de ese cambio estructural usando contrastes de Chow". El PDF dice que "se utiliza la modificación del test de Chow (1960), conocida como Quandt Likelihood Ratio (QLR) Statistic (utilizando diferentes algoritmos)" y propone el **10 de octubre de 2008**, pero el `.R` **no calcula ningún test de Chow ni QLR**: sólo corre `gets::isat()` (saturación con indicadores de impulso, escalón y tendencia, con $p$-valor de recorte $\approx 2\times10^{-4}$), que es un algoritmo de **detección** de quiebres/atípicos y no un contraste de Chow. `isat` retiene decenas de indicadores concentrados en sep-dic de 2008 (y en 2000, 2001, 2002 y 2011), y el 10-oct-2008 aparece como indicador de escalón (SIS) y de tendencia (TIS), lo que respalda la fecha como *episodio atípico*; pero el PDF no informa estadísticos, p-valores ni cuántos indicadores se retienen. Los contrastes de arriba son los que faltan:
+
+* **Media de $r_t$:** el Chow en 2008-10-10 **no rechaza al 5%** ($p\approx 0{,}085$) y el sup-F (QLR) tampoco ($p\approx 0{,}18$).
+* **Varianza ($r_t^2$):** el Chow en 2008-10-10 **no rechaza** ($p\approx 0{,}44$): la volatilidad de 2008 es un pico transitorio (agrupamiento de volatilidad), no un cambio de régimen en la fecha propuesta. El sup-F sí rechaza ($p\approx 0$) pero con el quiebre en **diciembre de 2011** (menor volatilidad posterior).
+
+Es decir, con un Chow en la fecha propuesta **no se confirma un cambio estructural el 10-oct-2008**; lo que se ve en 2008 es un episodio de alta volatilidad que justifica los modelos GARCH de la Pregunta 2(b).
+:::
+
+```{r reg7, include=FALSE}
+reg("Pregunta 2 (a), cambio estructural", "Procedimiento", "No se calcula ningún Chow/QLR: el .R sólo usa gets::isat() (IIS/SIS/TIS); no se informan estadísticos ni p-valores.")
+reg("Pregunta 2 (a), enunciado", "Texto", "El enunciado dice 'hasta 31/09/2019' (fecha inexistente); el PDF usa 30/09/2019.")
+reg("Pregunta 2 (a), caracterización", "Texto", "Faltan media, desvío, asimetría y curtosis de r_t (el enunciado pide caracterizar y describir).")
+reg("Pregunta 2 (a), Chow", "Resultado", "El Chow del 10-oct-2008 no rechaza ni en la media (p ~ 0,085) ni en la varianza (p ~ 0,44); sólo el sup-F de la varianza rechaza (quiebre en dic-2011).")
+```
+
+## Inciso (b): efectos ARCH/GARCH
+
+::: bug
+**ERROR en el `.R`: la serie de retornos se trunca en noviembre de 2018.** Antes de la Pregunta 2(b) el `.R` hace `rt <- ts(rt, frequency = 250, start = c(2000, 01, 01), end = c(2019, 09, 30))`. En `ts()`, `start` y `end` son vectores (año, período): `end = c(2019, 09, 30)` se lee como **(2019, 9)**, es decir, el período 9 del año 2019 con 250 períodos por año. Resulta una serie de $19\times250 + 9 = 4.759$ observaciones, y **se descartan las últimas ~207 observaciones** (hasta el 30-sep-2019). Todas las estimaciones GARCH del PDF (Figura 7: el eje horizontal llega a ~4.700) usan sólo los datos hasta **fines de noviembre de 2018**, aunque el título de la figura dice "01.01.2000 - 30.09.2019". Aquí se estima primero con la serie truncada (como en el `.R`) y luego con la muestra completa.
+:::
+
+```{r ts_trunc}
+rt_full   <- as.numeric(rt)
+rt_script <- ts(rt_full, frequency = 250, start = c(2000, 01, 01), end = c(2019, 09, 30))
+cat("Obs. con ts(start/end) del .R:", length(rt_script), "· obs. de la muestra completa:", length(rt_full), "\n")
+cat("La serie truncada termina el", format(index(rt)[length(rt_script)]), "(no el 30-09-2019)\n")
+```
+
+```{r reg8, include=FALSE}
+reg("Pregunta 2 (b)-(c), Figura 7 y modelos", "Código → PDF", "ts(rt, frequency = 250, start = c(2000,1,1), end = c(2019,9,30)) trunca a 4.759 obs. (hasta nov-2018); end = c(2019,9) es el período 9 de 2019.")
+```
+
+```{r garch_fun}
+# ARCH(1), GARCH(1,1), TGARCH(1,1) y EGARCH(1,1) con los mismos specs que el .R
+ajustar <- function(R) {
+  R <- as.numeric(R)
+  rt1 <- arima(ts(R), order = c(1, 0, 0))
+  g10 <- ugarchfit(ugarchspec(mean.model = list(armaOrder = c(0, 0)), variance.model = list(garchOrder = c(1, 0))), R)
+  g11 <- ugarchfit(ugarchspec(mean.model = list(armaOrder = c(0, 0)), variance.model = list(garchOrder = c(1, 1))), R)
+  tg  <- ugarchfit(ugarchspec(variance.model = list(model = "fGARCH", garchOrder = c(1, 1), submodel = "TGARCH"),
+                              mean.model = list(armaOrder = c(0, 0), include.mean = TRUE), distribution.model = "std"), R)
+  eg  <- ugarchfit(ugarchspec(variance.model = list(model = "eGARCH", garchOrder = c(1, 1)),
+                              mean.model = list(armaOrder = c(0, 0), include.mean = TRUE), distribution.model = "std"), R)
+  list(R = R, ar1 = rt1, g10 = g10, g11 = g11, tg = tg, eg = eg)
+}
+fit_s <- ajustar(rt_script)   # como en el .R (4.759 obs.)
+fit_f <- ajustar(rt_full)     # muestra completa (4.966 obs.)
+```
+
+```{r normalidad}
+# Tests de normalidad: el .R usa normtest::jb.norm.test / kurtosis.norm.test / skewness.norm.test (paquete archivado)
+# Equivalentes: tseries::jarque.bera.test, moments::anscombe.test (curtosis) y moments::agostino.test (asimetría)
+norm3 <- function(z) { z <- as.numeric(z)
+  c(JB = unname(jarque.bera.test(z)$statistic), `p JB` = jarque.bera.test(z)$p.value,
+    Curtosis = kurtosis(z), `p curt.` = anscombe.test(z)$p.value, Asimetria = skewness(z), `p asim.` = agostino.test(z)$p.value) }
+tn <- rbind(`rt` = norm3(fit_s$R), `Residuos AR(1)` = norm3(fit_s$ar1$residuals),
+            `Residuos GARCH(1,1) estandarizados` = norm3(residuals(fit_s$g11, standardize = TRUE)))
+kable(tn, digits = 4, caption = "Normalidad (serie truncada, como en el .R): se rechaza siempre")
+cat("AR(1): phi =", round(coef(fit_s$ar1)[1], 4), "(ee", round(sqrt(fit_s$ar1$var.coef[1, 1]), 4), ") · Box-Pierce(1) p =", round(Box.test(fit_s$ar1$residuals)$p.value, 3), "\n")
+```
+
+```{r archlm}
+cat("Test ARCH (aTSA::arch.test) sobre los residuos del AR(1) (serie truncada):\n")
+invisible(arch.test(fit_s$ar1))
+```
+
+```{r tabla_garch}
+cf <- function(f) f@fit$robust.matcoef
+kable(cf(fit_s$g10), digits = 5, caption = "ARCH(1) (QML, ee robustos), serie truncada")
+kable(cf(fit_s$g11), digits = 5, caption = "GARCH(1,1) (QML, ee robustos), serie truncada")
+kable(cf(fit_f$g11), digits = 5, caption = "GARCH(1,1) (QML, ee robustos), muestra completa")
+z11 <- residuals(fit_s$g11, standardize = TRUE)
+cat("GARCH(1,1) truncado: Ljung-Box(10) de los residuos estandarizados p =", round(Box.test(z11, lag = 10, type = "Ljung-Box")$p.value, 3),
+    "| de los residuos estandarizados al cuadrado p =", round(Box.test(z11^2, lag = 10, type = "Ljung-Box")$p.value, 3), "\n")
+cat("Box-Pierce sobre la SERIE de varianzas estimadas (lo que hace el .R): p =", format(Box.test(fit_s$g11@fit$var, type = "Box-Pierce")$p.value, digits = 3), "\n")
+```
+
+::: ok
+Se confirman: (i) hay **efectos ARCH** en los residuos (todos los LM y Q rechazan), (ii) los residuos no son normales, y (iii) el **GARCH(1,1)** es una representación adecuada: $\hat\alpha_1 \approx 0{,}11$-$0{,}12$ y $\hat\beta_1 \approx 0{,}87$-$0{,}88$ significativos, los residuos estandarizados al cuadrado no tienen autocorrelación (Ljung-Box(10), $p \approx 0{,}34$-$0{,}40$) y $\hat\alpha_1+\hat\beta_1 \approx 0{,}98$-$0{,}99$ (alta persistencia). El ARCH(1) da una estimación degenerada ($\hat\omega\approx 0$ con $p\approx 1$ y errores estándar enormes), lo que justifica pasar al GARCH(1,1).
+:::
+
+::: bug
+**ERROR en la verificación de residuos del GARCH(1,1) (`.R`) y afirmación del PDF.** El PDF dice que el GARCH(1,1) "posee residuos ruido blanco". El `.R` lo "verifica" con `Box.test(garch11@fit$var, type = "Box-Pierce")`, que contrasta autocorrelación **en la serie de varianzas condicionales estimadas** ($\hat\sigma^2_t$), no en los residuos. Ese test *debe* rechazar siempre (la varianza condicional es persistente por construcción), y el propio comentario del `.R` dice *"Se rechaza la hipótesis nula -----> Autocorrelación"*, lo cual contradice la conclusión del PDF. La verificación correcta es sobre los **residuos estandarizados** $\hat\epsilon_t/\hat\sigma_t$ (y sus cuadrados): ver arriba (Ljung-Box(10): $p \approx 0{,}07$ en los residuos estandarizados con la serie truncada y $0{,}05$ con la completa; $p \approx 0{,}34$-$0{,}40$ en sus cuadrados). Es decir, los residuos al cuadrado sí son ruido blanco (no queda efecto ARCH), pero en los residuos estandarizados hay autocorrelación débil al 10% (el modelo de la media se limitó a una constante). Además, el `.R` aplica `jb.norm.test` a `garch11@fit$residuals` (residuos **sin** estandarizar), con lo cual la comparación de normalidad con el AR(1) no es apropiada.
+:::
+
+::: disc
+**Más observaciones sobre la Pregunta 2(b).**
+
+1. El comentario del `.R` dice, para el GARCH(1,1): *"constante es estadísticamente significativa y omega no es estadísticamente significativo"*. Es cierto aquí ($p_\omega \approx 0{,}67$), pero el PDF **no menciona** que $\omega$ no es significativo ni que se trata de una especificación con errores normales y errores estándar robustos (`ugarchfit` reporta ambos; el `.R` imprime el objeto entero). Con la muestra completa los resultados son similares.
+2. Con la serie truncada (la del PDF) $\hat\alpha_1$ es significativo sólo al 5% con errores robustos ($p\approx 0{,}047$), mientras que con la muestra completa lo es al 1% ($p\approx 0{,}005$): la evidencia de efecto ARCH en el GARCH(1,1) es más débil en la muestra que usa el PDF, y el PDF no lo menciona.
+3. El PDF no contrasta el GARCH(1,1) con una $t$ de Student (la serie tiene curtosis ≈ 11), mientras que los modelos del inciso (c) sí usan `distribution.model = "std"`: la comparación entre (b) y (c) mezcla distribuciones.
+:::
+
+```{r reg9, include=FALSE}
+reg("Pregunta 2 (b), residuos GARCH(1,1)", "Código → PDF", "Box.test sobre garch11@fit$var (serie de varianzas) no verifica ruido blanco de residuos; el .R mismo concluye 'autocorrelación'. Corresponde mirar residuos estandarizados.")
+reg("Pregunta 2 (b), normalidad", "Código", "jb.norm.test/kurtosis/skewness se aplican a fit$residuals (sin estandarizar).")
+reg("Pregunta 2 (b), GARCH(1,1)", "Texto", "No se informa que omega no es significativo ni la sensibilidad de alpha1 a los errores robustos; (b) usa errores normales y (c) usa t de Student.")
+```
+
+```{r fig7, fig.height=4.2}
+par(mfrow = c(1, 2))
+plot.ts(fit_s$g11@fit$var, main = "GARCH(1,1) - serie truncada (como el .R)", ylab = expression(hat(sigma)^2), xlab = "Tiempo")
+plot.ts(fit_f$g11@fit$var, main = "GARCH(1,1) - muestra completa",           ylab = expression(hat(sigma)^2), xlab = "Tiempo")
+par(mfrow = c(1, 1))
+cat("Máximo de la varianza estimada: serie truncada =", format(max(fit_s$g11@fit$var), digits = 3), "· muestra completa =", format(max(fit_f$g11@fit$var), digits = 3),
+    "(PDF, Figura 7: ≈ 0,0026, hacia la observación 2.200, en octubre de 2008)\n")
+cat("Fecha del máximo:", format(index(rt)[which.max(fit_f$g11@fit$var)]), "\n")
+```
+
+::: ok
+La **Figura 7** se reproduce: el pico de la varianza estimada es de ≈ 0,0026 en torno a la observación 2.200 (**octubre de 2008**) y hay otros episodios en 2000-2003, 2010-2011 y 2015-2016. El comentario del PDF ("gran variabilidad ... crisis financiera internacional de 2008") es correcto. La figura del PDF no dice que usa sólo la serie hasta noviembre de 2018 ni que lo graficado es la **varianza** (no la volatilidad $\hat\sigma_t$, aunque el eje y el título dicen "Volatilidad").
+:::
+
+## Inciso (c): asimetría y efecto apalancamiento
+
+```{r asim}
+cat("--- TGARCH(1,1) con t de Student (serie truncada, como el .R) ---\n")
+kable(cf(fit_s$tg), digits = 5)
+cat("\n--- EGARCH(1,1) con t de Student (serie truncada) ---\n")
+kable(cf(fit_s$eg), digits = 5)
+cat("\n--- Muestra completa ---\nTGARCH:\n"); kable(cf(fit_f$tg), digits = 5)
+cat("EGARCH:\n"); kable(cf(fit_f$eg), digits = 5)
+```
+
+::: bug
+**ERROR en el PDF/`.R` (Pregunta 2(c)): se interpretan mal los parámetros de asimetría.**
+
+1. **EGARCH.** En `rugarch`, el modelo eGARCH es $\ln\sigma_t^2=\omega+\alpha_1 z_{t-1}+\gamma_1(|z_{t-1}|-E|z|)+\beta_1\ln\sigma^2_{t-1}$. El parámetro de **asimetría** (efecto apalancamiento) es **`alpha1`** (negativo y significativo: $-0{,}14$ a $-0{,}15$, $|t|>11$ con errores robustos), mientras que **`gamma1`** mide el efecto de **magnitud** (tamaño) del shock. El `.R` ("el coeficiente gamma1 es el que corresponde al término de asimetría") y el PDF ("este efecto (medido por $\gamma_1$) sí lo es") **toman el parámetro equivocado**. La conclusión cualitativa (sí hay apalancamiento en el EGARCH) se mantiene porque $\hat\alpha_1<0$ es significativo, pero la justificación con $\gamma_1$ no es correcta.
+2. **TGARCH.** El PDF/`.R` afirman que $\eta_{11}$ **no es estadísticamente significativo** y que no hay efecto apalancamiento. En esta réplica, **`eta11` ≈ 1,000 (error estándar ≈ 0,11; $t\approx 8$-$9$ con errores robustos)** es altamente significativo: **no se reproduce** la afirmación del PDF/`.R`. Además, $\hat\eta_{11}$ queda **exactamente en el límite superior del espacio paramétrico** ($|\eta_{11}|<1$): sólo los shocks negativos aumentan la volatilidad, de modo que, si algo, hay *más* evidencia de asimetría, no menos (los errores estándar en el borde deben tomarse con cautela). Por lo tanto, la conclusión del PDF de que el TGARCH no encuentra apalancamiento y el EGARCH sí ("*no se encuentra evidencia ... si se considera un modelo TGARCH, mientras que sí se encuentra si se considera un modelo EGARCH*") **no se sostiene**: ambos modelos muestran asimetría y apalancamiento.
+:::
+
+::: nota
+La discrepancia con el TGARCH puede deberse a diferencias de versión de `rugarch` (en versiones antiguas la optimización podía terminar en otro máximo local) o de datos (Yahoo *AdjClose* vs. FRED); el `.R` no reporta los coeficientes en ningún comentario. Con ambos conjuntos de datos (truncado y completo) se obtiene el mismo resultado ($\hat\eta_{11}\approx 1$), por lo que no parece ser un problema de la serie. Se recomienda no extraer una conclusión del TGARCH sin comparar las verosimilitudes y probar otras distribuciones (p. ej., GJR-GARCH).
+:::
+
+```{r asim2}
+ic <- function(f) c(AIC = infocriteria(f)[1], BIC = infocriteria(f)[2])
+kable(rbind(`GARCH(1,1) normal` = ic(fit_f$g11), `TGARCH(1,1) t` = ic(fit_f$tg), `EGARCH(1,1) t` = ic(fit_f$eg)), digits = 4,
+       caption = "Criterios de información (muestra completa; por observación)")
+cat("Correlación de la volatilidad estimada TGARCH-EGARCH:", round(cor(fit_f$tg@fit$var, fit_f$eg@fit$var), 3), "\n")
+par(mfrow = c(2, 1), mar = c(2, 2, 2, 0.5))
+plot.ts(fit_f$tg@fit$var, main = "TGARCH"); plot.ts(fit_f$eg@fit$var, main = "EGARCH")
+par(mfrow = c(1, 1))
+```
+
+```{r reg10, include=FALSE}
+reg("Pregunta 2 (c), EGARCH", "Código → PDF", "Se toma gamma1 como término de asimetría; en rugarch es alpha1 (gamma1 es el efecto de magnitud). La conclusión (apalancamiento) se mantiene porque alpha1 < 0 es significativo.")
+reg("Pregunta 2 (c), TGARCH", "Resultado → PDF", "El PDF dice que eta11 no es significativo (sin apalancamiento); se obtiene eta11 ≈ 1 (t ≈ 9, en el borde del espacio paramétrico): TGARCH también indica asimetría.")
+```
+
+# Cuadro-resumen de errores y discrepancias
+
+```{r resumen}
+kable(registro, row.names = FALSE, caption = "Todas las discrepancias marcadas en este documento")
+```
+
+::: nota
+**Lo que sí se reproduce sin diferencias:** las Figuras 1-5; los estadísticos ADF, PP y KPSS de la Tabla 1 (aunque la interpretación del PP de niveles no es correcta); la selección de ARMA(1,0) para el IPMP; la Tabla 2 (VAR(1)) y la Tabla 3 (Granger); la no cointegración de Johansen; las Figuras 6 y 7 (con la salvedad de la truncación de la muestra); el GARCH(1,1) y la asimetría del EGARCH.
+
+**Lo más importante a corregir:** (1) la lectura del test PP en niveles (no rechaza la raíz unitaria en el IPMP y rechaza sólo al 5%, no al 1%, en el ITCRM); (2) la selección del ARMA del ITCRM (el componente estacional no es significativo y no minimiza AIC/BIC; además el código tiene sintaxis inválida); (3) **no se hace ningún contraste de Chow** en la Pregunta 2(a) (y el Chow en la fecha propuesta no rechaza); (4) la muestra de la Pregunta 2(b)-(c) está **truncada a noviembre de 2018** por un error en `ts()`; (5) la verificación de ruido blanco del GARCH(1,1) se hace sobre la serie de varianzas; (6) en el EGARCH se interpreta `gamma1` en lugar de `alpha1` como asimetría, y el resultado del TGARCH (eta11 no significativo) **no se reproduce**.
+:::
