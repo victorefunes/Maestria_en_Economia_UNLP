@@ -1,0 +1,552 @@
+---
+title: "Examen Final - Regresiones por Cuantiles (UNLP)"
+subtitle: "Réplica en R del `Examen Final.do` y contraste con `Examen Final (R).pdf`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>",
+                      fig.align = "center")
+options(digits = 5, scipen = 999)
+suppressPackageStartupMessages({
+  library(haven); library(quantreg); library(ggplot2); library(knitr)
+})
+# Ruta de datos: el .Rmd vive en la carpeta "Examen/"
+ruta <- if (file.exists("Datos/EKC-data.dta")) "Datos/EKC-data.dta" else "EKC-data.dta"
+```
+
+```{css, echo=FALSE}
+.disc {border-left: 6px solid #c0392b; background: #fdecea; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.disc::before {content: "⚠ ERROR / DISCREPANCIA"; display: block; font-weight: bold; color: #c0392b; margin-bottom: 4px;}
+.bug {border-left: 6px solid #8e1b10; background: #f9d6d2; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.bug::before {content: "⛔ ERROR EN EL CÓDIGO (.do) QUE SE TRASLADA AL PDF"; display: block; font-weight: bold; color: #8e1b10; margin-bottom: 4px;}
+.ok {border-left: 6px solid #27ae60; background: #eafaf1; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.ok::before {content: "✔ COINCIDE CON EL PDF"; display: block; font-weight: bold; color: #27ae60; margin-bottom: 2px;}
+.nota {border-left: 6px solid #2980b9; background: #eaf2f8; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.nota::before {content: "ℹ NOTA"; display: block; font-weight: bold; color: #2980b9; margin-bottom: 2px;}
+```
+
+::: nota
+**Cómo leer este documento.** Cada bloque de código replica en R una sección del `.do` de Stata (`Examen Final.do`). Las cifras del PDF de respuestas (`Examen Final (R).pdf`) están cargadas a mano en las tablas de comparación. La columna **Marca** muestra ⚠ cuando la réplica se aparta del PDF más allá de la tolerancia indicada (redondeo a 3 decimales para coeficientes; ruido de remuestreo para los errores estándar *bootstrap* y los tests, que no pueden coincidir exactamente con Stata porque los generadores de números aleatorios son distintos). Los recuadros **rojos** señalan errores o discrepancias del *texto*, las *cifras* o el *procedimiento*; los recuadros **granate** señalan un error del código `.do` que además contamina el PDF; los **verdes** confirman coincidencias; los **azules** son notas. Al final hay un cuadro-resumen de todos los errores. Los Ejercicios 2 y 3 del examen son conceptuales (sin código en el `.do`): se revisa el texto del PDF contra el enunciado y contra el paper de Lombardo y Martínez Correa.
+:::
+
+```{r helpers}
+# Comparación numérica R vs PDF. tol = diferencia absoluta máxima tolerada.
+cmp <- function(nombre, r, pdf, tol, dig = 3) {
+  dif <- r - pdf
+  data.frame(Concepto = nombre, R = round(r, dig), PDF = pdf, Dif = round(dif, dig),
+             Marca = ifelse(abs(dif) > tol, "⚠", "✔"), check.names = FALSE, row.names = NULL)
+}
+# Significatividad estilo PDF (* 10%, ** 5%, *** 1%)
+stars <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+# Test de Wald tipo F de Stata (`test` tras sqreg/regress): F = W/q con df2 = N - k
+wald <- function(Rm, theta, V, df2) {
+  Rm <- matrix(Rm, ncol = length(theta))
+  g  <- Rm %*% theta
+  W  <- drop(t(g) %*% solve(Rm %*% V %*% t(Rm)) %*% g)
+  q  <- nrow(Rm)
+  c(F = W / q, df1 = q, df2 = df2, p = pf(W / q, q, df2, lower.tail = FALSE))
+}
+# Bootstrap de regresión por cuantiles (resampleo de observaciones, como bsqreg / sqreg de Stata)
+#  - indiv: una remuestra por cuantil (bsqreg, uno por uno)      -> errores estándar de las tablas
+#  - joint: una remuestra para todos los cuantiles (sqreg)       -> covarianzas cruzadas, para los tests
+#    (el PDF usa 100 reposiciones; aquí los tests usan Bj = 1000 para que el resultado de referencia sea estable)
+qr_boot <- function(y, X, taus, B = 100, seed = 123, Bj = 1000) {
+  n <- nrow(X); k <- ncol(X); vars <- colnames(X)
+  pt_ <- sapply(taus, function(t) rq.fit.br(X, y, tau = t)$coefficients)
+  dimnames(pt_) <- list(vars, paste0("q", taus * 100))
+  se_ <- sapply(seq_along(taus), function(j) {
+    set.seed(seed)                       # `set seed 123` justo antes de cada regresión (nota 2 del enunciado)
+    bs <- t(replicate(B, { i <- sample.int(n, n, replace = TRUE); rq.fit.br(X[i, , drop = FALSE], y[i], tau = taus[j])$coefficients }))
+    sqrt(diag(cov(bs)))
+  })
+  dimnames(se_) <- dimnames(pt_)
+  set.seed(seed)
+  bj <- t(replicate(Bj, { i <- sample.int(n, n, replace = TRUE)
+                         unlist(lapply(taus, function(t) rq.fit.br(X[i, , drop = FALSE], y[i], tau = t)$coefficients)) }))
+  Vj <- cov(bj); nm <- as.vector(outer(vars, colnames(pt_), paste, sep = "|")); dimnames(Vj) <- list(nm, nm)
+  list(b = pt_, se = se_, V = Vj, theta = as.vector(pt_), n = n, k = k, vars = vars, taus = taus,
+       p = 2 * pt(-abs(pt_ / se_), n - k))
+}
+# Restricciones de igualdad de coeficientes entre todos los cuantiles, para las variables `vs`
+R_eq <- function(fit, vs) {
+  k <- fit$k; nt <- length(fit$taus); col <- function(j, v) (j - 1) * k + which(fit$vars == v)
+  do.call(rbind, lapply(seq_len(nt - 1), function(m) do.call(rbind, lapply(vs, function(v) {
+    r <- rep(0, k * nt); r[col(1, v)] <- 1; r[col(m + 1, v)] <- -1; r }))))
+}
+# Cuatro tests de la Tabla 3 / Tabla 5 del PDF
+tests4 <- function(fit) {
+  tt <- list(todos = c("lgdp","lgdp2","educ1","educ2","urbano"), desarrollo = c("lgdp","lgdp2"),
+             educ = c("educ1","educ2"), urbano = "urbano")
+  t(sapply(tt, function(vs) wald(R_eq(fit, vs), fit$theta, fit$V, fit$n - fit$k)))
+}
+# Efecto marginal del PBI evaluado en la media de lgdp
+me_lgdp <- function(b, m) b["lgdp"] + 2 * b["lgdp2"] * m
+# Tabla estilo PDF: coef + estrellas (e.e.)
+fmt_tab <- function(b, se, p, vars, nom) {
+  M <- sapply(seq_len(ncol(b)), function(j) sprintf("%.3f%s (%.3f)", b[vars, j], stars(p[vars, j]), se[vars, j]))
+  dimnames(M) <- list(nom, colnames(b)); M
+}
+# Comparación coeficiente por coeficiente con una lista del PDF (b, se, st)
+cmp_tab <- function(fit, pdf, cols) {
+  do.call(rbind, lapply(names(pdf), function(v) {
+    bR <- fit$b[v, ]; sR <- fit$se[v, ]; stR <- stars(fit$p[v, ])
+    data.frame(Variable = v, Col = cols, `Coef R` = round(bR, 4), `Coef PDF` = pdf[[v]]$b,
+               `Marca coef` = ifelse(abs(bR - pdf[[v]]$b) > 0.0006, "⚠", "✔"),
+               `e.e. R` = round(sR, 3), `e.e. PDF` = pdf[[v]]$se,
+               `Marca e.e.` = ifelse(abs(sR - pdf[[v]]$se) > pmax(0.35 * pdf[[v]]$se, 0.003), "⚠", "✔"),
+               `Est. R` = stR, `Est. PDF` = pdf[[v]]$st,
+               `Marca signif.` = ifelse(stR == pdf[[v]]$st, "✔", "⚠"), check.names = FALSE, row.names = NULL)
+  }))
+}
+resumen_cmp <- function(df) cat("Coeficientes que difieren:", sum(df$`Marca coef` == "⚠"), "de", nrow(df),
+  "| e.e. que difieren >35% (ruido bootstrap):", sum(df$`Marca e.e.` == "⚠"),
+  "| marcas de significatividad que difieren:", sum(df$`Marca signif.` == "⚠"), "\n")
+```
+
+# Datos y generación de variables
+
+```{r datos}
+d <- as.data.frame(read_dta(ruta))
+d$lgdp2 <- d$lgdp^2
+n <- nrow(d); m <- mean(d$lgdp)
+taus <- c(.10, .25, .50, .75, .90)
+cols <- paste0("QR(", sprintf("%.2f", taus), ")")
+cat("Observaciones:", n, "| regiones:", length(unique(d$region)), "| años:", range(d$time),
+    "| media de lgdp (lgdp_mean):", format(m, digits = 7), "\n")
+cat("Observaciones con polu = 0:", sum(d$polu == 0), "| educ1 > 100:", sum(d$educ1 > 100),
+    "| urbano > 100:", sum(d$urbano > 100), "\n")
+print(summary(d[, c("polu", "lgdp", "educ1", "educ2", "urbano")]))
+```
+
+::: nota
+**Calidad de los datos (no mencionada en el PDF).** (i) `educ1` es "% de la población > 12 años con primaria completa" y `urbano` es "% de población urbana", pero hay `r sum(d$educ1 > 100)` observaciones con `educ1` > 100% (máximo 187%) y `r sum(d$urbano > 100)` con `urbano` > 100% (máximo 116,8%): son porcentajes imposibles. (ii) Hay una observación con `polu` = 0 exacto (región 3, 2018), que además es la de mayor `lgdp` (19,385). (iii) La etiqueta de `lgdp` dice "Logartimo" (typo en el `.dta`). Ninguno de estos puntos se discute en el PDF y pueden afectar los efectos de la educación y la urbanización (que son los menos robustos del ejercicio).
+:::
+
+::: nota
+El `.do` fija el directorio con una ruta absoluta de otra computadora (`G:/Mi unidad/JM/...`, línea 5-6), por lo que no corre tal cual en otra máquina; además usa `set seed 12345` **una sola vez** (línea 11), cuando el enunciado (nota al pie 3) pide `set seed 123` en la línea previa a *cada* regresión con bootstrap. Esta réplica sigue la instrucción del enunciado (`set.seed(123)` antes de cada estimación), por lo que los errores estándar bootstrap no coinciden exactamente con los de Stata en ninguno de los dos casos.
+:::
+
+# Ejercicio 1
+
+## (a) MCO y QR del modelo (1) — Tabla 1
+
+```{r modelo1}
+X1 <- model.matrix(~ lgdp + lgdp2, data = d)
+y  <- d$polu
+ols1 <- lm(polu ~ lgdp + lgdp2, data = d)
+fit1 <- qr_boot(y, X1, taus, B = 100)
+s1 <- summary(ols1)$coefficients
+# Tabla 1 (formato PDF): MCO usa e.e. convencionales (regress); QR usa bootstrap (bsqreg)
+b1  <- cbind(MCO = coef(ols1), fit1$b);       colnames(b1)  <- c("MCO", cols)
+se1 <- cbind(MCO = s1[, 2], fit1$se);         colnames(se1) <- c("MCO", cols)
+p1  <- cbind(MCO = s1[, 4], fit1$p);          colnames(p1)  <- c("MCO", cols)
+T1_R <- fmt_tab(b1, se1, p1, c("lgdp", "lgdp2", "(Intercept)"), c("lgdp", "lgdp2", "constante"))
+T1_R <- rbind(T1_R, Observaciones = rep(n, 6))
+kable(T1_R, caption = "Tabla 1 (réplica en R): modelo (1). MCO con e.e. convencionales; QR con e.e. bootstrap (100 reposiciones)")
+```
+
+```{r tabla1-cmp}
+fit1$b <- cbind(MCO = coef(ols1), fit1$b); fit1$se <- cbind(MCO = s1[, 2], fit1$se); fit1$p <- cbind(MCO = s1[, 4], fit1$p)
+cols6 <- c("MCO", cols)
+pdf1 <- list(
+  lgdp  = list(b = c(.912, .829, .870, 1.029, .701, .932), se = c(.099, .068, .073, .161, .169, .460), st = c("***","***","***","***","***","**")),
+  lgdp2 = list(b = c(-.059, -.057, -.058, -.064, -.048, -.061), se = c(.005, .003, .003, .008, .008, .021), st = rep("***", 6)),
+  `(Intercept)` = list(b = c(5.353, 5.119, 5.081, 4.585, 6.527, 6.387), se = c(.470, .311, .344, .744, .815, 2.158), st = rep("***", 6)))
+c1 <- cmp_tab(fit1, pdf1, cols6)
+kable(c1, caption = "Tabla 1: R vs. PDF (e.e. con bootstrap de 100 reposiciones; tolerancia de coeficientes = 0,0006; e.e.: ±35%)")
+resumen_cmp(c1)
+```
+
+::: ok
+**Tabla 1.** Los 18 coeficientes puntuales coinciden con el PDF a tres decimales (no dependen del remuestreo) y los $n = 288$ también. Los errores estándar bootstrap tienen el orden de magnitud del PDF (las pequeñas diferencias son ruido de remuestreo) y las estrellas de significatividad coinciden.
+:::
+
+::: disc
+**Nota al pie de las Tablas 1, 2, 4 (errores estándar).** La nota dice que *todos* los datos entre paréntesis son "desvíos estándar (bootstrap 100 réplicas)". Pero (i) las columnas **MCO** (`regress`) y **Within** (`xtreg, fe`) del `.do` usan errores estándar *convencionales*, no bootstrap: la `se` de MCO en la Tabla 1 (0,099 para `lgdp`) es exactamente la de `regress`; y (ii) son *errores* estándar (la desviación estándar es de la variable, no del estimador). No cambia ninguna cifra, pero la nota es incorrecta.
+:::
+
+```{r me1}
+me1_R <- c(MCO = unname(me_lgdp(coef(ols1), m)), sapply(1:5, function(j) me_lgdp(fit1$b[, j + 1], m)))
+kable(rbind(cmp("Efecto marginal lgdp, MCO", me1_R[1], -0.079, 0.0006),
+            cmp("Efecto marginal lgdp, q10", me1_R[2], -0.122, 0.0006),
+            cmp("Efecto marginal lgdp, q25", me1_R[3], -0.106, 0.0006),
+            cmp("Efecto marginal lgdp, q50", me1_R[4], -0.048, 0.0006),
+            cmp("Efecto marginal lgdp, q75", me1_R[5], -0.106, 0.0006),
+            cmp("Efecto marginal lgdp, q90", me1_R[6], -0.085, 0.0006)),
+      caption = "Efecto marginal de lgdp evaluado en la media de lgdp (8,359785): R vs. texto del PDF")
+```
+
+::: ok
+**Efectos marginales del modelo (1)** (-0,079; -0,122; -0,106; -0,048; -0,106; -0,085) y la nota al pie 3 (lgdp medio = 8,359785) coinciden con el PDF. También es cierto que lgdp y lgdp² son significativos en todas las estimaciones.
+:::
+
+```{r pico1}
+# Punto de giro (máximo) de la CKA: lgdp* = -b1 / (2 b2)
+pico <- -fit1$b["lgdp", ] / (2 * fit1$b["lgdp2", ])
+kable(data.frame(Estimación = cols6, `lgdp* (máximo)` = round(pico, 2), `PBI per cápita (miles u.m.)` = round(exp(pico) / 1000, 2),
+                 check.names = FALSE), caption = "Punto de giro de la U invertida")
+```
+
+::: nota
+El PDF dice que el efecto marginal "es considerablemente mayor (en valor absoluto)" en los cuantiles 0.10, 0.25 y 0.75, pero el efecto se evalúa en la **media** de lgdp (8,36), que queda **por encima** del punto de giro (entre 7,3 y 8,0 según el cuantil, ver tabla): todos los efectos marginales son negativos por construcción de la U invertida. La frase "el efecto marginal sobre la media condicional no es un buen resumen" es correcta pero el PDF no ofrece ningún test formal en el inciso (a) (el test de homogeneidad recién aparece en el (c)), de modo que "no es homogéneo" en el modelo (1) es sólo una afirmación visual. Más abajo se hace el test.
+:::
+
+```{r test1}
+t1 <- wald(R_eq(fit1, c("lgdp", "lgdp2")), fit1$theta, fit1$V, fit1$n - fit1$k)
+kable(data.frame(Test = "[q10=q25=q50=q75=q90]: lgdp lgdp2 (modelo 1)", F = round(t1["F"], 2),
+                 gl = sprintf("(%d, %d)", t1["df1"], t1["df2"]), `p-valor` = round(t1["p"], 4), check.names = FALSE, row.names = NULL),
+      caption = "Test de homogeneidad de los efectos de lgdp en el modelo (1) (no figura en el PDF)")
+```
+
+::: disc
+**Texto del inciso (a): homogeneidad no testeada.** El PDF afirma que "el efecto marginal del lgdp sobre el índice de contaminación **no es homogéneo** a lo largo de la distribución condicional" en el modelo (1), pero no presenta ningún test (el enunciado sólo pide el test de homogeneidad en el inciso (c), para el modelo ampliado). El test de la tabla anterior es el respaldo formal que falta, y **no rechaza** la homogeneidad (F ≈ 1,5; p ≈ 0,14; en el modelo ampliado el mismo test sobre `lgdp lgdp2` tampoco rechaza: p = 0,94 en la Tabla 3 del PDF). Es decir: las diferencias entre los efectos marginales puntuales (-0,122 ... -0,048) no son estadísticamente distinguibles, y la frase del PDF ("no siendo el efecto sobre la media condicional un buen resumen") no está respaldada por evidencia formal.
+:::
+
+## (b) Gráfico de dispersión con las predicciones — Figura 1
+
+```{r figura1, fig.width=8, fig.height=5}
+pal <- c(polu = "#1a476f", polu1_q10 = "#90353b", polu1_q25 = "#55752f", polu1_q50 = "#e37e00", polu1_q75 = "#6e8e84", polu1_q90 = "#c10534")
+P1 <- X1 %*% fit1$b[, -1]; colnames(P1) <- paste0("polu1_q", taus * 100)
+long1 <- rbind(data.frame(serie = "polu", lgdp = d$lgdp, y = d$polu),
+               do.call(rbind, lapply(colnames(P1), function(s) data.frame(serie = s, lgdp = d$lgdp, y = P1[, s]))))
+long1$serie <- factor(long1$serie, levels = names(pal))
+ggplot(long1, aes(lgdp, y, colour = serie)) + geom_point(size = 1.6) + scale_colour_manual(values = pal) +
+  labs(x = "Logaritmo del GDP per cápita (PPP constante)", y = "Emisiones de CO2 (kg. per GDP del 2005)", colour = NULL,
+       title = "Figura 1 (réplica): polución observada y predicha por cuantil, modelo (1)") + theme_bw(base_size = 10)
+```
+
+```{r cruce1}
+# Observaciones donde las predicciones NO están ordenadas (q10 <= q25 <= q50 <= q75 <= q90)
+cruza <- apply(P1, 1, is.unsorted)
+cat("Observaciones con cruce de cuantiles en el modelo (1):", sum(cruza), "de", n, "\n")
+kable(round(cbind(lgdp = d$lgdp, P1)[cruza, ], 3), row.names = FALSE, caption = "Modelo (1): observaciones donde los cuantiles predichos se cruzan")
+cat("Predicciones negativas (CO2 < 0) por cuantil:", colSums(P1 < 0), "\n")
+```
+
+::: disc
+**Texto de la Figura 1 (cuantiles ordenados).** El PDF dice "como es de esperar, se observa que el cuantil condicional 0.90 tiene los niveles de polución predichos más altos, mientras que el 0.10 los más bajos". No se cumple en todo el rango: para las dos observaciones de mayor lgdp (18,353 y 19,385) la predicción del cuantil **0.75 supera a la del 0.90** (hay *quantile crossing* ya en el modelo (1), visible en el propio gráfico del PDF, donde los puntos verde-azulado quedan por encima de los rojos al final). Además, para lgdp = 19,385 el cuantil 0.10 predice una emisión de CO2 **negativa** (-0,18), imposible. El PDF sólo discute el cruce en el inciso (d) y en el modelo (2).
+:::
+
+## (c) Modelo ampliado (2) — Tabla 2 y Tabla 3
+
+```{r modelo2}
+X2 <- model.matrix(~ lgdp + lgdp2 + educ1 + educ2 + urbano, data = d)
+ols2 <- lm(polu ~ lgdp + lgdp2 + educ1 + educ2 + urbano, data = d)
+fit2 <- qr_boot(y, X2, taus, B = 100)
+s2 <- summary(ols2)$coefficients
+fit2$b  <- cbind(MCO = coef(ols2), fit2$b); fit2$se <- cbind(MCO = s2[, 2], fit2$se); fit2$p <- cbind(MCO = s2[, 4], fit2$p)
+ord2 <- c("lgdp", "lgdp2", "educ1", "educ2", "urbano", "(Intercept)")
+T2_R <- rbind(fmt_tab(fit2$b, fit2$se, fit2$p, ord2, c("lgdp", "lgdp2", "educ1", "educ2", "urbano", "constante")), Observaciones = rep(n, 6))
+colnames(T2_R) <- cols6
+kable(T2_R, caption = "Tabla 2 (réplica en R): modelo (2)")
+```
+
+```{r tabla2-cmp}
+pdf2 <- list(
+  lgdp   = list(b = c(.833, .818, .883, .838, .669, .847), se = c(.104, .056, .082, .145, .197, .414), st = c("***","***","***","***","***","**")),
+  lgdp2  = list(b = c(-.057, -.057, -.060, -.057, -.049, -.057), se = c(.005, .003, .004, .008, .010, .020), st = rep("***", 6)),
+  educ1  = list(b = c(-.027, -.014, -.030, -.030, -.025, -.042), se = c(.006, .007, .005, .005, .012, .031), st = c("***","**","***","***","**","")),
+  educ2  = list(b = c(.036, .015, .036, -.003, .091, .037), se = c(.044, .019, .021, .047, .083, .183), st = c("","","*","","","")),
+  urbano = list(b = c(.044, .019, .044, .060, .024, .096), se = c(.016, .013, .013, .017, .035, .066), st = c("***","","***","***","","")),
+  `(Intercept)` = list(b = c(4.064, 4.702, 3.642, 4.289, 4.402, 2.908), se = c(.833, .515, .504, .999, 1.436, 3.615), st = c("***","***","***","***","***","")))
+c2 <- cmp_tab(fit2, pdf2, cols6)
+kable(c2, caption = "Tabla 2: R vs. PDF")
+resumen_cmp(c2)
+```
+
+::: ok
+**Tabla 2 (cifras).** Los 36 coeficientes coinciden con el PDF a tres decimales. Las diferencias en errores estándar/estrellas, si las hay, están en casos límite (ver columnas de marca) y se deben al remuestreo.
+:::
+
+```{r me2}
+me2_R <- sapply(1:6, function(j) me_lgdp(fit2$b[, j], m))
+kable(rbind(cmp("Efecto marginal lgdp, MCO", me2_R[1], -0.114, 0.0006),
+            cmp("Efecto marginal lgdp, q10", me2_R[2], -0.133, 0.0006),
+            cmp("Efecto marginal lgdp, q25", me2_R[3], -0.117, 0.0006),
+            cmp("Efecto marginal lgdp, q50", me2_R[4], -0.116, 0.0006),
+            cmp("Efecto marginal lgdp, q75", me2_R[5], -0.142, 0.0006),
+            cmp("Efecto marginal lgdp, q90", me2_R[6], -0.110, 0.0006)),
+      caption = "Efecto marginal de lgdp (modelo 2) en la media de lgdp: R vs. PDF")
+```
+
+::: ok
+Los efectos marginales de lgdp del texto del modelo (2) (-0,114; -0,133; -0,117; -0,116; -0,142; -0,110) coinciden.
+:::
+
+```{r signif2}
+# Significatividad de cada regresor por estimación, en R y según el PDF (para verificar las afirmaciones del texto)
+sg <- rbind(
+  data.frame(Var = c("lgdp", "lgdp2", "educ1", "educ2", "urbano"),
+             t(sapply(c("lgdp", "lgdp2", "educ1", "educ2", "urbano"), function(v) stars(fit2$p[v, ]))), check.names = FALSE))
+colnames(sg) <- c("Variable", cols6)
+kable(sg, row.names = FALSE, caption = "Significatividad de los regresores del modelo (2) según R (en blanco = no significativo al 10%)")
+```
+
+::: disc
+**Texto del inciso (c): significatividad.** El PDF dice (i) que "*lgdp, lgdp² y educ1* son estadísticamente significativas ... tanto en la estimación por MCO como por QR" y (ii) que "*educ2* **no es** estadísticamente significativa en **ninguna** estimación". Ambas frases contradicen la propia Tabla 2 del PDF: (i) `educ1` **no** es significativa en QR(0.90) (-0,042 con e.e. 0,031) y (ii) `educ2` **sí** lo es (al 10%) en QR(0.25): `0,036*`. Una redacción correcta: "`educ1` es significativa en MCO y en los cuantiles 0.10-0.75 (no en el 0.90); `educ2` sólo es (marginalmente) significativa en el cuantil 0.25". Tampoco es cierto, en rigor, que "urbano sólo es significativa en MCO y en los cuantiles 0.25 y 0.50" *y* que tenga "mayor impacto en el cuantil 0.50": coincide con la tabla, pero el 0.90 tiene el mayor coeficiente (0,096), sólo que no significativo.
+:::
+
+### Tests de homogeneidad (Tabla 3)
+
+```{r tabla3}
+t2 <- tests4(fit2)
+T3 <- data.frame(Test = c("(1) todos", "(2) lgdp, lgdp2", "(3) educ1, educ2", "(4) urbano"),
+                 `F R` = round(t2[, "F"], 2), `gl R` = sprintf("(%d, %d)", t2[, "df1"], t2[, "df2"]), `p R` = round(t2[, "p"], 4),
+                 `F PDF` = c(2.15, .35, 2.00, 2.32), `gl PDF` = c("(20, 282)", "(8, 282)", "(8, 282)", "(4, 282)"),
+                 `p PDF` = c(.0033, .9435, .0465, .0572), check.names = FALSE, row.names = NULL)
+# ⚠ si la decisión al 5% (o la conclusión cualitativa) difiere
+T3$Marca <- ifelse((T3$`p R` < .05) != (T3$`p PDF` < .05) | abs(T3$`F R` - T3$`F PDF`) > 0.6, "⚠", "✔")
+kable(T3, caption = "Tabla 3: tests de igualdad de coeficientes entre cuantiles: R (bootstrap conjunto de 100 reposiciones) vs. PDF")
+```
+
+::: ok
+Los grados de libertad (20, 8, 8, 4 y denominador 282 = 288 - 6) coinciden con el PDF, y las matrices $R_1, \dots, R_4$ del PDF (comparaciones de cada cuantil contra el cuantil 0.10) son equivalentes a las construidas aquí (`R_eq`). Los estadísticos dependen de la matriz de covarianzas bootstrap, por lo que no pueden coincidir exactamente con Stata. Aquí se usan **1000** reposiciones conjuntas (el PDF usa 100): con sólo 100 remuestras, la matriz de covarianzas de 25 coeficientes (y la de las 20 restricciones del test (1)) está muy mal estimada y el estadístico F tiende a inflarse; con la misma semilla y 100 reposiciones esta réplica daba p ≈ 0,03 para el test (1), con 1000 da p ≈ 0,06.
+:::
+
+::: disc
+**Texto sobre la Tabla 3 y presentación de los tests.** (i) El PDF concluye que el test (1) rechaza "al 1%" (p = 0,0033), que el (3) rechaza al 5% pero no al 1% (p = 0,0465) y que el (4) rechaza al 10% pero no al 5% (p = 0,0572). Con 1000 reposiciones el test (1) da p ≈ 0,06 y el (3) p ≈ 0,09, es decir que ni el rechazo al 1% ni el rechazo al 5% de la educación se sostienen: son resultados **frágiles**, dependientes del número de reposiciones (100 son pocas para estimar una matriz de covarianzas de 25 × 25), y el texto los presenta con más seguridad de la que los datos permiten. Sólo el test (4) (urbano, p ≈ 0,07) y el (2) (p ≈ 0,94, homogéneo) se reproducen. (ii) El test (1) incluye también los coeficientes de lgdp y lgdp² que, según el test (2), son homogéneos: el rechazo global proviene entonces de la educación y la urbanización.
+:::
+
+## (d) Predicciones con regresores en su media y cruce de cuantiles — Figura 2
+
+```{r figura2, fig.width=8, fig.height=5}
+xm <- colMeans(d[, c("educ1", "educ2", "urbano")])
+P2 <- cbind(1, d$lgdp, d$lgdp2, xm["educ1"], xm["educ2"], xm["urbano"])[, 1:6] %*% fit2$b[, -1]
+colnames(P2) <- paste0("polu2_q", taus * 100)
+pal2 <- pal[-1]; names(pal2) <- colnames(P2)
+long2 <- do.call(rbind, lapply(colnames(P2), function(s) data.frame(serie = s, lgdp = d$lgdp, y = P2[, s])))
+ggplot(long2, aes(lgdp, y, colour = serie)) + geom_point(size = 1.6) + scale_colour_manual(values = pal2) +
+  labs(x = "Logaritmo del GDP per cápita (PPP constante)", y = "Emisiones de CO2 (kg. per GDP del 2005)", colour = NULL,
+       title = "Figura 2 (réplica): predicción por cuantil con educ1, educ2 y urbano en su media") + theme_bw(base_size = 10)
+```
+
+```{r cruce2}
+cruza2 <- apply(P2, 1, is.unsorted)
+cat("Observaciones con cruce de cuantiles en el modelo (2), regresores en su media:", sum(cruza2), "de", n, "\n")
+cat("Predicciones negativas por cuantil:", colSums(P2 < 0), "\n")
+# Propiedad algebraica (Bassett-Koenker, 1982): en la media muestral de TODOS los regresores no hay cruce
+Xbar2 <- colMeans(X2)
+kable(data.frame(Cuantil = taus, `Predicción en x̄` = round(drop(Xbar2 %*% fit2$b[, -1]), 4), check.names = FALSE),
+      caption = "Predicciones en la media muestral de todos los regresores (x̄): deben estar ordenadas por construcción")
+cat("¿Ordenadas en x̄?", !is.unsorted(drop(Xbar2 %*% fit2$b[, -1])), "\n")
+# Cruce en el modelo (1) y en un grid de lgdp fuera de la muestra
+grid <- seq(4, 25, by = .1)
+Pg1 <- cbind(1, grid, grid^2) %*% fit1$b[, -1]
+Pg2 <- cbind(1, grid, grid^2, xm["educ1"], xm["educ2"], xm["urbano"]) %*% fit2$b[, -1]
+cat("Rango de lgdp en que cruzan los cuantiles (grid 4-25): modelo (1):", range(grid[apply(Pg1, 1, is.unsorted)]),
+    "| modelo (2):", if (any(apply(Pg2, 1, is.unsorted))) range(grid[apply(Pg2, 1, is.unsorted)]) else "ninguno", "\n")
+```
+
+::: disc
+**Texto del inciso (d): propiedad algebraica mal enunciada.** El PDF dice que "no habrá cruce de cuantiles muestrales **en el centro de la distribución de x**, por lo cual en este tramo sí se respeta el ordenamiento *cualesquiera sean los datos* y la distribución". La propiedad algebraica (Bassett y Koenker, 1982) es más precisa y más débil: las funciones de cuantiles condicionales *estimadas* están ordenadas **exactamente en la media muestral $\bar{x}$ de los regresores** (el "centroide" del diseño, siempre que el modelo tenga constante), no en un "tramo" ni en el "centro de la distribución" (ni la mediana ni la moda); fuera de $\bar{x}$ no hay garantía y el cruce puede aparecer en las colas. La tabla anterior verifica la propiedad en $\bar{x}$. Además, el PDF no muestra evidencia de que en la Figura 2 *no haya* cruce: en esta réplica, evaluando con `educ1`, `educ2` y `urbano` en su media, no hay cruces en la muestra para el modelo (2), pero sí aparecen al extrapolar a lgdp más altos (ver rango más arriba) y, como se mostró en la Figura 1, el modelo (1) ya tiene cruces dentro de la muestra.
+:::
+
+::: disc
+**Texto del inciso (d): consecuencia del cruce.** El PDF dice que el cruce "tiene que ver con errores de especificación del modelo y, de esta manera, se tendrán estimaciones **sesgadas**". El cruce es un problema porque los cuantiles condicionales verdaderos son monótonos en $\tau$ (una función de distribución) y las estimaciones no lo son: implica que la distribución condicional estimada no es una distribución válida (densidad negativa) y que la interpretación por cuantiles se rompe. Su causa típica es la forma lineal o la estimación cuantil por cuantil con colas poco pobladas (varianza), no un "sesgo" en el sentido del PDF. El PDF omite también la solución estándar: reordenamiento (*rearrangement*, Chernozhukov, Fernández-Val y Galichon, 2010) o estimación conjunta con restricciones de monotonía. Finalmente, la Figura 2 muestra predicciones **negativas** de CO2 (≈ -0,26 en q10 con lgdp = 19,4), un problema de la forma funcional cuadrática que no se menciona.
+:::
+
+## (e) Efectos fijos por región — Tabla 4, Tabla 5 y Figura 3
+
+### El error del `.do` en la construcción de `zeta`
+
+```{r fe-setup}
+d$region_f <- factor(d$region)
+fe  <- lm(polu ~ lgdp + lgdp2 + educ1 + educ2 + urbano + region_f, data = d)      # regress ... region_2-region_6
+cf  <- coef(fe); sfe <- summary(fe)$coefficients
+alpha_rel <- c(`1` = 0, cf[grep("region_f", names(cf))]); names(alpha_rel) <- 1:6
+a_i <- alpha_rel[as.character(d$region)]
+# Réplica FIEL del .do (líneas 113-117):  replace zeta = polu - region_1 if region == 1   <-- region_1 es una DUMMY (=1)
+d$zeta_do <- ifelse(d$region == 1, d$polu - 1, d$polu - a_i)
+# Versión CORREGIDA: el efecto de la región base (region 1) es 0, no la dummy
+d$zeta_ok <- d$polu - a_i
+kable(data.frame(Región = 1:6, `Efecto fijo relativo a la región 1 (_b[region_i])` = round(alpha_rel, 4),
+                 `Resta en el .do` = c(1, round(alpha_rel[-1], 4)), `Resta correcta` = round(alpha_rel, 4), check.names = FALSE, row.names = NULL),
+      caption = "Efectos fijos restados a polu para construir zeta")
+```
+
+::: bug
+**Línea 114 del `.do`: `replace zeta=polu-region_1 if (region==1)`.** `region_1` es la *variable dummy* (vale 1 para la región 1), **no un coeficiente**. La región 1 es la categoría base en `regress ... region_2-region_6`, así que su efecto fijo relativo es 0 y la línea correcta es `replace zeta=polu if (region==1)`. Como está escrita, a las 48 observaciones de la región 1 se les **resta 1** de más, lo que desplaza la variable dependiente de un sexto de la muestra. El efecto no es neutro: cambia las pendientes de las regresiones por cuantiles (el resto de los efectos fijos sí se resta correctamente con `_b[region_i]`). Se comprueba abajo que **los números de las Tablas 4 y 5 y de la Figura 3 del PDF salen de la versión con el error** (los coeficientes coinciden con la réplica fiel del `.do` y no con la corregida).
+:::
+
+```{r fe-fit}
+Xf <- model.matrix(~ lgdp + lgdp2 + educ1 + educ2 + urbano, data = d)
+fit3_do <- qr_boot(d$zeta_do, Xf, taus, B = 100)   # réplica fiel del .do (con el error)
+fit3_ok <- qr_boot(d$zeta_ok, Xf, taus, B = 100)   # corregida
+# Within: LSDV = xtreg, fe (e.e. convencionales). La constante de xtreg es el promedio de los efectos fijos
+wi_b <- cf[c("lgdp", "lgdp2", "educ1", "educ2", "urbano")]; wi_se <- sfe[names(wi_b), 2]
+wi_const <- cf["(Intercept)"] + mean(alpha_rel)
+fit3_do$b  <- cbind(Within = c(wi_const, wi_b)[rownames(fit3_do$b)], fit3_do$b); fit3_ok$b <- cbind(Within = fit3_do$b[, 1], fit3_ok$b)
+wse <- c(`(Intercept)` = sfe["(Intercept)", 2], wi_se)
+fit3_do$se <- cbind(Within = wse[rownames(fit3_do$se)], fit3_do$se); fit3_ok$se <- cbind(Within = fit3_do$se[, 1], fit3_ok$se)
+wp <- c(`(Intercept)` = sfe["(Intercept)", 4], sfe[names(wi_b), 4])
+fit3_do$p <- cbind(Within = wp[rownames(fit3_do$p)], fit3_do$p); fit3_ok$p <- cbind(Within = fit3_do$p[, 1], fit3_ok$p)
+colnames(fit3_do$b)[1] <- colnames(fit3_ok$b)[1] <- colnames(fit3_do$se)[1] <- colnames(fit3_ok$se)[1] <- colnames(fit3_do$p)[1] <- colnames(fit3_ok$p)[1] <- "Within"
+colsW <- c("Within", cols)
+```
+
+```{r tabla4-do}
+pdf4 <- list(
+  lgdp   = list(b = c(.813, .914, .888, .859, .593, .726), se = c(.107, .058, .078, .106, .190, .441), st = c("***","***","***","***","***","")),
+  lgdp2  = list(b = c(-.055, -.061, -.060, -.058, -.046, -.052), se = c(.005, .003, .004, .006, .010, .022), st = c("***","***","***","***","***","**")),
+  educ1  = list(b = c(.013, .021, .008, .007, .005, -.005), se = c(.011, .008, .006, .005, .014, .031), st = c("","***","","","","")),
+  educ2  = list(b = c(.077, .146, .129, .117, .222, .127), se = c(.052, .033, .024, .037, .069, .183), st = c("","***","***","***","***","")),
+  urbano = list(b = c(-.056, -.123, -.088, -.078, -.109, -.046), se = c(.035, .016, .013, .0144, .034, .059), st = c("","***","***","***","***","")),
+  `(Intercept)` = list(b = c(6.015, 6.409, 6.144, 6.316, 6.855, 6.806), se = c(1.041, .776, .671, .740, 1.327, 3.665), st = c("***","***","***","***","***","*")))
+c4_do <- cmp_tab(fit3_do, pdf4, colsW)
+c4_ok <- cmp_tab(fit3_ok, pdf4, colsW)
+kable(c4_do, caption = "Tabla 4: réplica FIEL del .do (con el error de la línea 114) vs. PDF")
+cat("== Réplica fiel del .do ==\n"); resumen_cmp(c4_do)
+cat("== Versión corregida (región 1 con efecto 0) ==\n"); resumen_cmp(c4_ok)
+```
+
+::: ok
+**Tabla 4 (réplica fiel).** Con el código del `.do` tal cual, los 36 coeficientes de la Tabla 4 del PDF se reproducen a tres decimales (columna *Within* incluida, que no depende del error). Esto confirma que la Tabla 4 del PDF está construida con la variable `zeta` defectuosa.
+:::
+
+```{r tabla4-ok}
+T4_ok <- rbind(fmt_tab(fit3_ok$b, fit3_ok$se, fit3_ok$p, ord2, c("lgdp", "lgdp2", "educ1", "educ2", "urbano", "constante")), Observaciones = rep(n, 6))
+colnames(T4_ok) <- colsW
+kable(T4_ok, caption = "Tabla 4 CORREGIDA (zeta sin el error de la línea 114; Within igual que en el PDF)")
+dif4 <- sapply(c("lgdp", "lgdp2", "educ1", "educ2", "urbano", "(Intercept)"), function(v) round(fit3_ok$b[v, -1] - fit3_do$b[v, -1], 3))
+kable(t(dif4), caption = "Diferencia (corregida - PDF/.do) de los coeficientes QR de cada variable, por cuantil")
+```
+
+::: disc
+**Efecto sustantivo del error sobre las conclusiones del PDF (inciso e).** Con la corrección, los coeficientes de la regresión por cuantiles cambian de manera apreciable: `urbano` se achica en valor absoluto en los cuantiles 0.10-0.75 (de -0,123 / -0,088 / -0,078 / -0,109 a -0,055 / -0,052 / -0,059 / -0,088) y en el 0.90 pasa de -0,046 a +0,005; `educ2` se reduce aproximadamente a la mitad (q10: 0,146 → 0,070; q50: 0,117 → 0,046) y `educ1` aumenta de 0,005-0,008 a 0,012-0,019 en los cuantiles 0.25-0.75 (y baja de 0,021 a 0,011 en el 0.10). Cambian además **conclusiones de significatividad** que el PDF comenta: con la tabla corregida (a) `educ1` es significativa al 1% en los cuantiles 0.10, 0.25 y 0.50 (el PDF dice "no significativa excepto en el 0.10"), (b) `educ2` deja de ser significativa en el cuantil 0.50 (el PDF dice "significativa excepto en within y 0.90") y (c) `urbano` en el 0.75 sólo es significativa al 5%. Los sesgos de la comparación pooled vs. efectos fijos cambian de magnitud (diferencias de la tabla anterior: hasta 0,14 en `urbano` y 0,13 en `educ2`). Las columnas *Within* no cambian. (Con el remuestreo de 100 reposiciones, las estrellas de los casos límite pueden variar.)
+:::
+
+```{r bias}
+# Sesgo = (pooled, Tabla 2) - (efectos fijos, Tabla 4). Con las cifras del propio PDF.
+b2_pdf <- sapply(pdf2[1:5], function(z) z$b); b4_pdf <- sapply(pdf4[1:5], function(z) z$b)
+sesgo <- t(b2_pdf - b4_pdf); colnames(sesgo) <- colsW
+kable(round(sesgo, 3), caption = "Sesgo del estimador pooled = coeficiente de la Tabla 2 - coeficiente de la Tabla 4 (cifras del PDF). Positivo = el pooled sobreestima")
+```
+
+::: disc
+**Texto del inciso (e): signo de los "sesgos".** El PDF llama "sesgo negativo" cuando el coeficiente pooled es *menor* que el de efectos fijos y "sesgo positivo" cuando es *mayor*. Con esa convención (que se cumple para `lgdp`, `educ2` y `urbano`), **para `educ1` el sesgo es negativo, no positivo**: el coeficiente pooled (-0,014 a -0,042) es *menor* que el de efectos fijos (-0,005 a +0,021) en los cinco cuantiles y en within (-0,027 vs. 0,013), tal como muestra la tabla anterior. El PDF dice "los efectos marginales ... son drásticamente menores en el caso de `educ1` (**sesgo positivo**)": es "menores en valor absoluto" (el signo cambia de negativo a ≈ 0 o positivo) pero el sesgo del pooled es negativo. Además, "`lgdp` es mayor en los cuantiles 0.10, 0.25 y 0.50 (sesgo negativo) y menor en within y 0.75, 0.90": la comparación es entre el coeficiente de FE (Tabla 4) y el pooled (Tabla 2): en los cuantiles 0.10-0.50 el de FE es **mayor**, por lo que el pooled está sesgado *hacia abajo* (✔), pero el PDF no aclara cuál de las dos tablas es el "mayor", y la frase "es mayor en los cuantiles ... y menor en within" queda ambigua.
+:::
+
+::: disc
+**Texto del inciso (e): Canay (2011), ventajas y supuestos.** El enunciado pide "indicar explícitamente qué estimador se está usando, citando el paper de referencia" y "explicar las ventajas de utilizar dicho método". El PDF sólo nombra a Canay (2011) y a *within*; no describe el estimador (dos pasos: (1) estimar los efectos fijos $\hat{\alpha}_i$ por *within* y (2) hacer QR de $y_{it}-\hat{\alpha}_i$ sobre $x_{it}$), ni su **supuesto clave** (los efectos fijos son un puro desplazamiento de localización, es decir, no dependen de $\tau$; no heterogeneidad en las pendientes), ni la condición de consistencia ($T \to \infty$ más rápido que $n$: aquí $T = 48$ y $n = 6$ regiones, que es razonable), ni las ventajas respecto a Koenker (2004) (estimar $n$ efectos fijos conjuntamente con los $\beta(\tau)$ con penalización) o a una QR con dummies (problema de parámetros incidentales). La "ventaja" descripta en el PDF es la del estimador *within* para la media (eliminar la heterogeneidad inobservable), no la del estimador de Canay.
+:::
+
+::: nota
+**Errores estándar del segundo paso (Canay).** El `.do` hace `bsqreg zeta ...` tratando a `zeta` como dato observado: el bootstrap no re-estima los efectos fijos en cada réplica (ignora que $\hat\alpha_i$ es un regresando *generado* en un primer paso) y remuestrea observaciones i.i.d. ignorando la correlación serial dentro de cada región (48 años por región, serie económica persistente). Ambos efectos tienden a **subestimar** los errores estándar. No cambian los coeficientes, pero sí la significatividad de la Tabla 4 y los tests de la Tabla 5 (el PDF no lo advierte). La variante adecuada sería un *block bootstrap* por región.
+:::
+
+```{r tabla5}
+tt_do <- tests4(fit3_do); tt_ok <- tests4(fit3_ok)
+T5 <- data.frame(Test = c("(1) todos", "(2) lgdp, lgdp2", "(3) educ1, educ2", "(4) urbano"),
+                 `F fiel`  = round(tt_do[, "F"], 2), `p fiel`  = round(tt_do[, "p"], 4),
+                 `F corr.` = round(tt_ok[, "F"], 2), `p corr.` = round(tt_ok[, "p"], 4),
+                 `F PDF` = c(1.57, .62, 1.25, 2.34), `p PDF` = c(.0590, .7635, .2710, .0557), check.names = FALSE, row.names = NULL)
+kable(T5, caption = "Tabla 5: tests de homogeneidad (réplica fiel del .do, versión corregida y PDF). Todos con gl (20/8/8/4, 282)")
+```
+
+::: nota
+La Tabla 5 del PDF (F(20,282)=1,57, p=0,0590; etc.) tiene los mismos grados de libertad que la réplica. En la réplica fiel con 1000 reposiciones, los tests (2) y (4) coinciden con el PDF (p ≈ 0,84 vs. 0,76 y p ≈ 0,057 vs. 0,056); los tests (1) y (3) dan p ≈ 0,30 y 0,24 (vs. 0,059 y 0,27 del PDF): diferencias de ruido de remuestreo, y no cambian la conclusión de no rechazo al 5%. El PDF concluye que los efectos "no difieren estadísticamente (al 5%)", pero con su propio p = 0,059 el test (1) está apenas por encima del umbral, de modo que la lectura "homogéneos" es frágil con 100 reposiciones. Entre la réplica fiel y la corregida cambia sobre todo el test (4) (`urbano`): con la corrección el p pasa de ≈ 0,057 (heterogéneo al 10%, como dice el PDF) a ≈ 0,40, es decir, **homogéneo**: otra conclusión del PDF que depende del error de la línea 114.
+:::
+
+```{r figura3, fig.width=8, fig.height=5}
+P3 <- function(fit) cbind(1, d$lgdp, d$lgdp2, xm["educ1"], xm["educ2"], xm["urbano"]) %*% fit$b[, -1]
+P3do <- P3(fit3_do); P3ok <- P3(fit3_ok)
+colnames(P3do) <- colnames(P3ok) <- paste0("polu3_q", taus * 100)
+long3 <- rbind(
+  cbind(Version = "Réplica fiel del .do (= PDF)", do.call(rbind, lapply(colnames(P3do), function(s) data.frame(serie = s, lgdp = d$lgdp, y = P3do[, s])))),
+  cbind(Version = "Corregida (región 1 con efecto 0)", do.call(rbind, lapply(colnames(P3ok), function(s) data.frame(serie = s, lgdp = d$lgdp, y = P3ok[, s])))))
+ggplot(long3, aes(lgdp, y, colour = serie)) + geom_point(size = 1.2) + scale_colour_manual(values = pal2 |> setNames(paste0("polu3_q", taus * 100))) +
+  facet_wrap(~Version, ncol = 1) +
+  labs(x = "Logaritmo del GDP per cápita (PPP constante)", y = "Emisiones de CO2 (kg. per GDP del 2005)", colour = NULL,
+       title = "Figura 3 (réplica): modelo con efectos fijos por región (Canay, 2011)") + theme_bw(base_size = 10)
+cat("Cruces de cuantiles (fiel / corregida):", sum(apply(P3do, 1, is.unsorted)), "/", sum(apply(P3ok, 1, is.unsorted)), "\n")
+cat("Mínimo de la predicción q10 (fiel / corregida):", round(min(P3do[, 1]), 3), "/", round(min(P3ok[, 1]), 3), "\n")
+```
+
+::: disc
+**Figura 3.** Las dos figuras tienen la misma forma de U invertida, pero la de la réplica fiel al `.do` (la del PDF) llega a predicciones de CO2 más negativas (mínimo ≈ -0,55 en q10) que la Figura 2 (≈ -0,26) y que la versión corregida (≈ -0,21): el PDF **no comenta** que pasar a efectos fijos *no elimina* los valores negativos imposibles de CO2 en el extremo derecho (y que su magnitud depende del error de la línea 114). Además, el PDF afirma que la Figura 3 es "análoga" a las anteriores pero los niveles de las curvas no son comparables entre la Figura 2 y la 3: el nivel absoluto de $\hat\beta_0(\tau)$ en el segundo paso de Canay depende de la normalización de los efectos fijos (aquí, región 1 = base), por lo que sólo la **forma** de las curvas es interpretable.
+:::
+
+## (f) Variables instrumentales (comentario conceptual)
+
+```{r ej1f, echo=FALSE, results="asis"}
+cat("No hay código en el `.do` ni instrumentos en la base `EKC-data.dta` (sólo `region`, `time`, `polu`, `lgdp`, `educ1`, `educ2`, `urbano`), de modo que el inciso (f) sólo puede evaluarse como texto.\n")
+```
+
+::: disc
+**Texto del inciso (f).** (i) El PDF dice "los regresores del modelo son endógenos ... por lo que las estimaciones por **MCO** serían sesgadas e inconsistentes": el problema planteado por el colega (el nivel de polución y el desarrollo "se determinan **simultáneamente**") es de **simultaneidad / causalidad inversa**, y afecta también a los estimadores de **QR** de los incisos (a)-(e), no sólo a MCO (la QR condicional tampoco identifica el efecto causal con regresores endógenos). El PDF nunca usa la palabra simultaneidad ni causalidad inversa. (ii) "Método de variables instrumentales generalizado (conocido como método de mínimos cuadrados en dos etapas)": son cosas distintas (MC2E es el caso particular de MGM/IV con errores homocedásticos; "generalizado" suele referir a GMM). (iii) "Este sesgo se puede ver como un sesgo por variable omitida, donde las variables omitidas son los residuos de los regresores endógenos en los instrumentos": es la lógica del *control function* (Lee, 2007), no la del estimador IVQR de Chernozhukov y Hansen (2005) que cita a continuación, cuyo principio es *invertir* la condición de momento $P[Y \le q(D,X,\tau) \mid X, Z] = \tau$ sobre una grilla de valores del coeficiente de los endógenos hasta que el coeficiente del instrumento sea cero. El PDF mezcla ambos enfoques. (iv) No se menciona qué instrumentos *válidos* serían aquí (relevancia y exogeneidad; p. ej. rezagos del PBI u otras variables exógenas a la polución), que es lo que pide el enunciado ("instrumentos válidos").
+:::
+
+# Ejercicio 2 (descomposiciones; LyM2019)
+
+Es un ejercicio conceptual sin código en el `.do`. Se revisa el texto del PDF contra el enunciado y contra el paper de Lombardo y Martínez Correa (disponible en `Material teórico/`).
+
+::: disc
+**Enunciado (errores de redacción en el propio examen).** El enunciado dice "Lombardo y Martinez (**2019**) (a partir de acá **LyM2009**)" y enlaza "LyM2009": es una inconsistencia (2019 vs. 2009) que el PDF de respuestas corrige en silencio ("LyM2019"). También escribe "Koenker y Basset" (con una *t*) y "podrían haber por utilizar" en 2(c). El PDF de respuestas tiene **14 páginas**, mientras que el enunciado fija un máximo de **11 páginas** (incluidos cuadros, ecuaciones y gráficos) y pide letra Times New Roman de al menos 12 puntos; las notas al pie y las tablas del PDF parecen estar en un tamaño menor.
+:::
+
+::: disc
+**2(a) Supuestos: falta el soporte común.** El enunciado cita "Los dos supuestos necesarios ... son la hipótesis de independencia condicional (*ignorability*)…" y deja los puntos suspensivos. La frase completa del paper dice que los dos supuestos son **(i) independencia condicional (*ignorability*) y (ii) la región de soporte común en las variables explicativas**; y que "se agrega, además, el supuesto implícito de que el convenio colectivo no tiene efectos indirectos sobre los trabajadores no cubiertos". El PDF explica *ignorability* y los efectos indirectos, pero **nunca menciona el soporte común** (overlap): que para cada $X$ de los cubiertos existan trabajadores no cubiertos comparables, necesario para que el ponderador $\Psi(X)=P(D_B=1|X)/P(D_B=0|X)$ esté bien definido; en el paper la muestra se restringe a observaciones en el soporte común (p. ej. nota al pie 46). Es un faltante relevante de la respuesta (el enunciado pide "dando detalles sobre su relevancia"). Dicho esto, el diagnóstico del PDF sobre *ignorability* ("no pareciera cumplirse" por las diferencias de la Tabla 1 del paper y por la selección hacia puestos cubiertos) coincide con lo que reconocen los propios autores (Sección 5.2: "parecería existir selección en trabajos cubiertos ... y, por lo tanto, no se cumpliría el supuesto de ignorabilidad").
+:::
+
+::: disc
+**2(b) Contrafactuales: signos y "misma dirección".** Las ecuaciones (1) y (2) del PDF y los dos grupos contrafactuales son correctos. Pero el PDF dice que con el contrafactual (1) los efectos estructura son "positivos y significativos (cuantiles 10, 25 y 50)", que con el (2) "resultaron **negativos**" y, a continuación, que "ambos resultados apuntan hacia la misma dirección". Leídas literalmente, las dos frases se contradicen. La explicación (que el PDF omite) es que el Apéndice E del paper invierte el signo de la comparación (la brecha total pasa a ser *sin convenio menos con convenio*, negativa en toda la distribución), de modo que un efecto estructura de signo opuesto significa lo mismo: el convenio sube los salarios, sobre todo en la cola izquierda. En la Tabla E1, además, el efecto estructura es negativo y significativo en **todos** los cuantiles (no sólo los bajos), mientras que en la Tabla 3 sólo es significativo del 10 al 50: la robustez es cualitativa, no idéntica. Tampoco se dice (como el enunciado pide) *si hubo dificultades* con la elección: el paper no reporta dificultad, y sólo indica que "los resultados son robustos al cambio del grupo contrafactual"; el PDF debería afirmar explícitamente que no las hubo.
+:::
+
+::: disc
+**2(c) Sección 5.4: respuesta incompleta.** El enunciado pide exponer "cuáles son los vínculos con la metodología utilizada **y si existen ventajas y/o desventajas** en dicha elección". El PDF explica por qué los autores usan QR *no condicional* (RIF, Firpo et al., 2009) y no la QR condicional de Koenker y Bassett, pero **no discute ninguna ventaja/desventaja**: p. ej. (ventaja) la interpretación como efecto marginal sobre los cuantiles de la distribución *marginal* del salario (relevante para la desigualdad) y la conexión directa con la descomposición RIF de la Sección 4.2; (desventaja) la RIF-regresión es una aproximación lineal de primer orden (válida para cambios pequeños en la cobertura, no para tratamientos discretos), exige un modelo de la densidad condicional/incondicional, y no distingue entre efecto de composición y de estructura sin supuestos adicionales; la QR condicional, en cambio, no responde a la pregunta de interés distributivo (el efecto sobre el cuantil 10 *condicional* no es el efecto sobre el cuantil 10 *incondicional*). La explicación del PDF sí es correcta en lo que dice.
+:::
+
+# Ejercicio 3 (regresiones RIF y pobreza)
+
+::: ok
+**3(a).** La verificación del PDF es correcta: $\nu(F_Y)=\int RIF(y;\nu,F_Y)\,dF_Y(y)=\int \mathbb{1}(y<z)(1-y/z)^\alpha dF_Y(y)=\int_0^z(1-y/z)^\alpha dF_Y(y)=FGT(\alpha)$, que es la primera línea de la condición (4) de Firpo et al. (2009, p. 957).
+:::
+
+::: disc
+**3(a) y 3(b): precisiones faltantes.** (i) En 3(a), el PDF afirma $r(y)$ como RIF y verifica la integral, pero no explica *por qué* $r(y)$ es la RIF y no sólo una función con esperanza FGT: para un funcional lineal $\nu(F)=\int g\,dF$ con $g(y)=\mathbb{1}(y<z)(1-y/z)^\alpha$ la función de influencia es $IF=g(y)-\nu$, de donde $RIF=IF+\nu=g(y)$. (ii) En 3(b) el PDF indica que la condición es importante "para que la RIF se pueda recomputar utilizando la ley de esperanzas iteradas ... $E[RIF]=\nu(F_Y)$" y que "vincula la distribución no condicional con la condicional": es correcto pero omite la consecuencia central de la metodología: $E[RIF]=\nu$ implica que $E[RIF\mid X]$ es un modelo para el *funcional incondicional* y que, si $E[RIF\mid X]=X'\gamma$, entonces $\gamma$ es el **efecto parcial incondicional** (UPE) de un cambio de $X$ sobre $\nu$ — que es lo que permite estimar los determinantes de la pobreza por MCO sobre la RIF. (iii) No se advierte la limitación específica para FGT: con $\alpha=0$ la RIF es binaria ($\mathbb{1}(y<z)$) y la regresión es un modelo de probabilidad lineal (con el problema de predicciones fuera de $[0,1]$), y con $\alpha=1,2$ la RIF depende de $z$ y es cero para $y \ge z$ (masa en cero), lo que vuelve poco precisa la aproximación lineal.
+:::
+
+# Cuadro-resumen de errores y discrepancias
+
+```{r resumen, echo=FALSE, results="asis"}
+cat('
+| # | Ubicación | Tipo | Error / discrepancia |
+|---|---|---|---|
+| 1 | `.do`, línea 114 | **Código** | `replace zeta=polu-region_1`: `region_1` es la dummy (=1), no un coeficiente; la región base debe restar 0. Sesga la variable dependiente de la región 1 en 1 unidad y **contamina las Tablas 4 y 5 y la Figura 3** del PDF (los coeficientes del PDF se reproducen sólo con el error) |
+| 2 | `.do`, línea 11 vs. enunciado | Procedimiento | El enunciado pide `set seed 123` justo antes de cada regresión con bootstrap; el `.do` usa `set seed 12345` una sola vez |
+| 3 | `.do`, líneas 5-6 | Procedimiento | Ruta absoluta de otra máquina (`G:/Mi unidad/JM/...`): no corre tal cual |
+| 4 | Datos | Datos | `educ1` > 100% en 53 obs. (máx. 187%), `urbano` > 100% en 14 obs.; una obs. con `polu` = 0; no se discute en el PDF |
+| 5 | Notas de las Tablas 1, 2 y 4 | Terminología / texto | Se llama "desvíos estándar (bootstrap)" a errores estándar, y la nota los atribuye a *todas* las columnas, pero MCO y Within usan errores estándar convencionales |
+| 6 | Texto Ej. 1(a) | Texto | Se afirma que el efecto de `lgdp` es heterogéneo en el modelo (1) sin ningún test; el test formal no rechaza la homogeneidad (F ≈ 1,5; p ≈ 0,14) |
+| 7 | Texto Fig. 1 | Texto | "El cuantil 0.90 tiene los niveles más altos y el 0.10 los más bajos": falso para lgdp ≥ 18,35 donde el 0.75 supera al 0.90 (hay cruce ya en el modelo 1); predicciones de CO2 negativas |
+| 8 | Texto Ej. 1(c) | Texto | "`educ1` es significativa en MCO y QR" es falso en QR(0.90); "`educ2` no es significativa en ninguna estimación" es falso en QR(0.25) (`0,036*` en la propia Tabla 2) |
+| 9 | Tabla 3 y texto | Cifras / texto | p = 0,0033 (test global) y 0,0465 (educación) no son robustos: con 1000 reposiciones se obtienen p ≈ 0,06 y ≈ 0,09 (100 reposiciones son pocas para una matriz de covarianzas de 25 × 25); el rechazo "al 1%" del PDF no se sostiene |
+| 10 | Texto Ej. 1(d) | Texto | La propiedad algebraica de no cruce vale exactamente en la media muestral $\\bar{x}$ (Bassett-Koenker, 1982), no "en el centro de la distribución / en este tramo, cualesquiera sean los datos" |
+| 11 | Texto Ej. 1(d) | Texto | El cruce no implica "estimaciones sesgadas" sino una distribución condicional estimada inválida; se omite la solución (reordenamiento); no se menciona el CO2 negativo predicho |
+| 12 | Texto Ej. 1(e) | Texto | `educ1`: el pooled es *menor* que el de efectos fijos en todas las columnas, es decir, **sesgo negativo** (el PDF dice "positivo") |
+| 13 | Texto Ej. 1(e) | Omisión | No describe el estimador de Canay (2011) (dos pasos), ni su supuesto de efectos fijos como puro desplazamiento de localización, ni $T\\to\\infty$, ni sus ventajas frente a Koenker (2004); la "ventaja" que da es la del *within* de la media |
+| 14 | Texto Ej. 1(e) | Texto | "Homogéneos" con p = 0,059 (Tabla 5): conclusión frágil (rechaza al 10%); y la heterogeneidad de `urbano` (p = 0,056) desaparece con la corrección del error 1 (p ≈ 0,40) |
+| 15 | Procedimiento Ej. 1(e) | Procedimiento | El bootstrap de `bsqreg zeta` ignora que `zeta` es un regresando generado y la correlación serial dentro de cada región: errores estándar subestimados; debería remuestrearse por bloques (región) |
+| 16 | Figura 3 | Presentación | Niveles no comparables con la Figura 2 (normalización del efecto fijo); persisten predicciones negativas (≈ -0,55) no comentadas |
+| 17 | Texto Ej. 1(f) | Texto | No identifica el problema como simultaneidad/causalidad inversa ni que afecta también a la QR; confunde "variables instrumentales generalizado" con MC2E y mezcla *control function* con IVQR (Chernozhukov-Hansen); no propone instrumentos válidos |
+| 18 | Enunciado Ej. 2 | Enunciado | "Lombardo y Martinez (2019)" vs. "LyM2009"; "Koenker y Basset"; "podrían haber por utilizar" |
+| 19 | PDF completo | Formato | 14 páginas vs. máximo de 11 del enunciado; notas al pie y tablas en tamaño menor a 12 pt |
+| 20 | Texto Ej. 2(a) | Omisión | No menciona el supuesto de **soporte común**, que el paper cita junto con *ignorability* (la frase del enunciado queda truncada con "…") |
+| 21 | Texto Ej. 2(b) | Texto | "Positivos" con el contrafactual (1) y "negativos" con el (2), pero "misma dirección": se omite que el Apéndice E invierte el signo de la comparación (y que allí el efecto estructura es significativo en **todos** los cuantiles); no responde explícitamente si hubo dificultades |
+| 22 | Texto Ej. 2(c) | Omisión | No expone ventajas/desventajas de RIF vs. QR condicional, que es lo que pide el enunciado |
+| 23 | Texto Ej. 3(a)-(b) | Omisión | No justifica por qué $r(y)$ es la RIF, ni el UPE ($E[RIF|X]=X\\gamma$), ni las limitaciones para FGT con $\\alpha = 0, 1, 2$ |
+')
+```
+
+# Información de sesión
+
+```{r sesion}
+sessionInfo()
+```
