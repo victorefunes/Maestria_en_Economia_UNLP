@@ -1,0 +1,641 @@
+---
+title: "Examen Final - Macroeconomía del Empleo y de los Ingresos (UNLP)"
+subtitle: "Réplica en R del `Examen Final.do` y contraste con `Examen Final (R).pdf`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    df_print: paged
+    code_folding: hide
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>",
+                      fig.align = "center")
+options(digits = 5, scipen = 999)
+suppressPackageStartupMessages({
+  library(haven); library(dplyr); library(knitr); library(sandwich); library(lmtest)
+})
+# Ruta de datos: el .Rmd vive en la carpeta "Examen/"
+dir_datos <- if (dir.exists("Datos")) "Datos/" else ""
+```
+
+```{css, echo=FALSE}
+.disc {border-left: 6px solid #c0392b; background: #fdecea; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.disc::before {content: "⚠ ERROR / DISCREPANCIA"; display: block; font-weight: bold; color: #c0392b; margin-bottom: 4px;}
+.bug {border-left: 6px solid #8e1b10; background: #f9d6d2; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.bug::before {content: "⛔ ERROR EN EL CÓDIGO (.do) QUE SE TRASLADA AL PDF"; display: block; font-weight: bold; color: #8e1b10; margin-bottom: 4px;}
+.ok {border-left: 6px solid #27ae60; background: #eafaf1; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.ok::before {content: "✔ COINCIDE CON EL PDF"; display: block; font-weight: bold; color: #27ae60; margin-bottom: 2px;}
+.nota {border-left: 6px solid #2980b9; background: #eaf2f8; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.nota::before {content: "ℹ NOTA"; display: block; font-weight: bold; color: #2980b9; margin-bottom: 2px;}
+```
+
+::: nota
+**Cómo leer este documento.** Cada bloque de código replica en R una sección del `.do` de Stata (`Examen Final.do`, que usa `prepara_base_2.do` y `prepara_base_3.do`). Las cifras del PDF de respuestas (`Examen Final (R).pdf`) están cargadas a mano en las tablas de comparación. La columna **Marca** muestra ⚠ cuando la réplica se aparta del PDF más allá de la tolerancia indicada (redondeo; para los coeficientes se admite 0,0015). Los recuadros **rojos** señalan errores o discrepancias del *texto*, las *cifras* o el *procedimiento*; los **granates**, un error del código `.do` que además contamina el PDF; los **verdes**, coincidencias; los **azules**, notas. Al final hay un cuadro-resumen. Los Ejercicios 1.1(a), 2.1, 2.2, 3.1 y 4 son conceptuales (sin código): se revisa el texto del PDF y se marcan solo los errores que se pueden señalar con certeza.
+
+**Limitación:** no hay Stata disponible en esta máquina; las rutinas de Stata (`heckman`, `oaxaca`, `probit ..., robust`, `margins`, `kdensity`) se reimplementaron a mano en R siguiendo su documentación. Donde algo no pudo verificarse se dice expresamente.
+:::
+
+```{r helpers}
+# Comparación numérica R vs PDF. tol = diferencia absoluta máxima tolerada.
+cmp <- function(nombre, r, pdf, tol = 0.0015, dig = 3) {
+  dif <- r - pdf
+  data.frame(Concepto = nombre, R = round(r, dig), PDF = pdf, Dif = round(dif, dig),
+             Marca = ifelse(abs(dif) > tol, "⚠", "✔"), check.names = FALSE, row.names = NULL)
+}
+stars <- function(p) ifelse(p < .01, "***", ifelse(p < .05, "**", ifelse(p < .10, "*", "")))
+# Registro de discrepancias (para el cuadro-resumen final)
+registro <- data.frame(Donde = character(), Tipo = character(), Detalle = character())
+reg <- function(donde, tipo, detalle) registro <<- rbind(registro, data.frame(Donde = donde, Tipo = tipo, Detalle = detalle))
+# Igualdad/rango "a la Stata": un faltante nunca cumple la condición
+`%e%` <- function(a, v) !is.na(a) & a %in% v
+inr <- function(a, lo, hi) !is.na(a) & a >= lo & a <= hi
+sf  <- function(x) ifelse(is.finite(x), x, NA_real_)   # Stata: x/0 y log(<=0) son faltantes
+```
+
+# Ejercicio 1
+
+## 1.1(a) Argumentos teóricos (texto)
+
+::: disc
+**ERROR conceptual (p. 1-2, sección "Esfuerzo").** El PDF define la utilidad $U(w,e,\tau)=w-e\tau$, donde $\tau$ es la *aversión al (desutilidad del) esfuerzo*. Sin embargo, al concluir dice que "los individuos con mayor **aversión al riesgo** se esforzarán menos... mientras que aquellos con menor **aversión al riesgo** se esforzarán más". Debería decir *aversión al esfuerzo*. No hay nada de riesgo en esa función de utilidad.
+:::
+
+```{r reg_11a, include=FALSE}
+reg("Ej. 1.1(a), p. 2", "Texto", "Dice 'aversión al riesgo' donde corresponde 'aversión al esfuerzo' (τ en U = w − eτ).")
+```
+
+## 1.1(b) Ecuación de Mincer: MCO y Heckman
+
+### Construcción de la muestra (réplica de `prepara_base_2.do`)
+
+```{r datos1}
+base <- read_dta(paste0(dir_datos, "Base.dta")) |>
+  mutate(across(everything(), ~ if (is.labelled(.x)) as.numeric(.x) else .x))
+
+d1 <- base |>
+  filter(!(pp04b_cod %e% 9700)) |>                 # excluye servicio doméstico
+  filter(cat_ocup %e% 3) |>                        # asalariados
+  filter(inr(ch06, 15, 60)) |>                     # 15 a 60 años
+  filter(!(!is.na(pp08d1) & pp08d1 < 0))           # sin no-respuesta de ingreso
+N_tras_filtros <- nrow(d1)
+
+d1 <- d1 |> mutate(
+  ilaho = sf(pp08d1 / (pp3e_tot * 4)), lilaho = sf(log(ilaho)),
+  ocupado = as.numeric(estado %e% 1), hombre = as.numeric(ch04 %e% 1), mujer = as.numeric(ch04 %e% 2),
+  edad = ch06, edad2 = ch06^2,
+  prii = as.numeric(nivel_ed %e% c(1, 7)), pric = as.numeric(nivel_ed %e% 2), seci = as.numeric(nivel_ed %e% 3),
+  secc = as.numeric(nivel_ed %e% 4), supi = as.numeric(nivel_ed %e% 5), supc = as.numeric(nivel_ed %e% 6)) |>
+  filter(prii + pric + seci + secc + supi + supc == 1) |>     # `drop if aux != 1`
+  mutate(
+    jefe = as.numeric(ch03 %e% 1), informal = as.numeric(pp07h %e% 2 | pp07i %e% 2),
+    agricultura = as.numeric(pp04b_cod %e% c(1, 101, 102, 103, 104, 200, 300)),
+    minas = as.numeric(pp04b_cod %e% c(600, 700, 800, 900)),
+    industria = as.numeric(pp04b_cod %e% c(10, 20, 26) | inr(pp04b_cod, 1001, 3300)),
+    construccion = as.numeric(pp04b_cod %e% 4000),
+    comercio = as.numeric(pp04b_cod %e% c(45, 48) | inr(pp04b_cod, 4501, 4811)),
+    transporte = as.numeric(pp04b_cod %e% 49 | inr(pp04b_cod, 4901, 5300)),
+    financiero = as.numeric(inr(pp04b_cod, 6400, 6600)),
+    # ATENCIÓN: igual que en prepara_base_2.do, `otros_sectores` NO excluye a `comercio`
+    otros_sectores = as.numeric(agricultura == 0 & minas == 0 & industria == 0 & construccion == 0 &
+                                  transporte == 0 & financiero == 0),
+    est_mediano = as.numeric(inr(pp04c, 6, 8)), est_grande = as.numeric(inr(pp04c, 9, 11)),
+    est_muygrande = as.numeric(!is.na(pp04c) & pp04c >= 12),
+    region2 = ifelse(aglomerado %e% 32, 32, ifelse(aglomerado %e% 33, 33, region)),
+    gba = as.numeric(region2 %e% 33), noa = as.numeric(region2 %e% 40), nea = as.numeric(region2 %e% 41),
+    cuyo = as.numeric(region2 %e% 42), pampeana = as.numeric(region2 %e% 43), patagonica = as.numeric(region2 %e% 44))
+
+xs <- c("hombre", "edad", "edad2", "pric", "seci", "secc", "supi", "supc", "jefe", "informal",
+        "agricultura", "minas", "construccion", "comercio", "transporte", "financiero", "otros_sectores",
+        "est_mediano", "est_grande", "est_muygrande", "gba", "noa", "nea", "cuyo", "pampeana", "patagonica")
+cat("Observaciones tras los filtros:", N_tras_filtros, "| con salario horario válido:", sum(!is.na(d1$lilaho)),
+    "| desocupados (estado = 2) dentro de cat_ocup = 3:", sum(d1$ocupado == 0), "\n")
+```
+
+::: bug
+**Error en `prepara_base_2.do` (se traslada a la Tabla 1 y a las Tablas 2-3).** La variable `otros_sectores` se define como *"no agricultura, no minas, no industria, no construcción, no transporte, no financiero"*: **no excluye a `comercio`**. Resultado: los trabajadores del comercio tienen `comercio = 1` **y** `otros_sectores = 1` a la vez. Cantidad de observaciones en esa situación: **`r sum(d1$comercio == 1 & d1$otros_sectores == 1)`**. Con la categoría base "Industria" y las dummies del PDF, el coeficiente de "Otros" (0,095) está contaminado: para el comercio el efecto es $\delta_{comercio}+\delta_{otros}$, no $\delta_{comercio}$. El PDF lo presenta (ecuación (1) y Tabla 1) como si fueran categorías excluyentes. Debería definirse `otros_sectores` también con `comercio == 0`.
+:::
+
+```{r reg_otros, include=FALSE}
+reg("Ej. 1.1(b), Tabla 1 y Tablas 2-3 (prepara_base_2.do)", "Código → PDF", "`otros_sectores` no excluye `comercio`: las dummies de sector no son excluyentes (se solapan en el comercio).")
+```
+
+### Estimación por MCO (`regress ... [w=pondiio], robust`)
+
+```{r ols}
+f1 <- reformulate(xs, "lilaho")
+m_ols <- lm(f1, data = d1, weights = pondiio)       # lm omite las obs. con lilaho faltante; las de peso 0 no cambian los coeficientes
+d_ols <- d1[!is.na(d1$lilaho) & d1$pondiio > 0, ]   # Stata también excluye ponderadores nulos
+ct <- coeftest(m_ols, vcov = vcovHC(m_ols, type = "HC1"))
+cat("N MCO =", sum(d_ols$pondiio > 0 & !is.na(d_ols$lilaho)), "(PDF 12.631) · R² =", round(summary(m_ols)$r.squared, 3), "(PDF 0,418)\n")
+```
+
+### Heckman en dos etapas (`heckman ..., select(ocupado = ...) twostep`)
+
+El `select(ocupado = ...)` de Stata usa como muestra a todos los individuos con `ocupado = 0` (censurados) y a los `ocupado = 1` con salario observado; los `ocupado = 1` **sin** salario válido (horas o ingreso iguales a cero) quedan fuera. Eso da 13.794 observaciones, como el PDF. Se implementa a mano la fórmula de Heckman (1979) / Greene para la varianza, que es la que usa `heckman, twostep` (y `sampleSelection::selection(method = "2step")`, con idénticos resultados).
+
+```{r heckman2}
+heck2 <- function(dat, y, xs, zs, sel) {
+  pr <- glm(reformulate(zs, sel), binomial("probit"), data = dat)
+  Zall <- model.matrix(pr); gam <- coef(pr); Vg <- vcov(pr)
+  idx <- dat[[sel]] == 1
+  Z <- Zall[idx, , drop = FALSE]; zg <- drop(Z %*% gam)
+  lam <- dnorm(zg) / pnorm(zg); del <- lam * (lam + zg)
+  X <- model.matrix(reformulate(xs), dat[idx, ]); Xs <- cbind(X, lambda = lam); yy <- dat[[y]][idx]
+  XtXi <- solve(crossprod(Xs)); b <- drop(XtXi %*% crossprod(Xs, yy)); e <- yy - drop(Xs %*% b)
+  n1 <- length(yy); th <- b["lambda"]
+  s2 <- sum(e^2) / n1 + th^2 * mean(del); rho2 <- th^2 / s2
+  A <- crossprod(Xs, (1 - rho2 * del) * Xs)
+  Q <- rho2 * crossprod(Xs, del * Z) %*% Vg %*% crossprod(Z, del * Xs)
+  V <- s2 * XtXi %*% (A + Q) %*% XtXi
+  list(b = b, V = V, se = sqrt(diag(V)), sigma = sqrt(s2), rho = th / sqrt(s2), probit = pr, n = nrow(dat), n1 = n1)
+}
+zs <- c("edad", "edad2", "pric", "seci", "secc", "supi", "supc")      # ecuación de selección
+dh <- d1[!is.na(d1$lilaho) | d1$ocupado == 0, ]
+dh$obs <- as.numeric(!is.na(dh$lilaho))
+h2 <- heck2(dh, "lilaho", xs, zs, "obs")
+cat("N Heckman =", h2$n, "(PDF 13.794) · N no censuradas =", h2$n1, "· lambda =", round(h2$b["lambda"], 3), "· rho =", round(h2$rho, 3), "· sigma =", round(h2$sigma, 3), "\n")
+```
+
+### Tabla 1 — réplica vs. PDF
+
+```{r tabla1}
+pdf_ols <- list(  # coeficiente, error estándar (PDF, Tabla 1, columna I)
+  "(Intercept)" = c(4.181, .131), hombre = c(.025, .019), edad = c(.027, .005), edad2 = c(0, 0), jefe = c(.066, .017), informal = c(-.358, .023),
+  pric = c(.011, .078), seci = c(.090, .076), secc = c(.182, .075), supi = c(.362, .076), supc = c(.531, .076),
+  agricultura = c(-.079, .059), minas = c(.505, .085), construccion = c(.032, .041), comercio = c(-.151, .022),
+  transporte = c(.039, .040), financiero = c(.242, .045), otros_sectores = c(.095, .028),
+  est_mediano = c(.088, .024), est_grande = c(.187, .027), est_muygrande = c(.118, .027),
+  gba = c(-.128, .030), noa = c(-.271, .028), nea = c(-.303, .030), cuyo = c(-.189, .030), pampeana = c(-.104, .027), patagonica = c(.099, .030))
+pdf_hk <- list(   # Tabla 1, columna II (Heckman en dos etapas)
+  "(Intercept)" = c(3.307, .417), hombre = c(.022, .018), edad = c(.052, .014), edad2 = c(0, 0), jefe = c(.060, .017), informal = c(-.380, .021),
+  pric = c(.105, .072), seci = c(.178, .070), secc = c(.328, .084), supi = c(.444, .086), supc = c(.714, .103),
+  agricultura = c(-.101, .084), minas = c(.410, .076), construccion = c(.022, .037), comercio = c(-.159, .024),
+  transporte = c(.020, .045), financiero = c(.262, .059), otros_sectores = c(.117, .029),
+  est_mediano = c(.090, .024), est_grande = c(.196, .027), est_muygrande = c(.124, .027),
+  gba = c(-.119, .047), noa = c(-.266, .044), nea = c(-.286, .047), cuyo = c(-.156, .046), pampeana = c(-.097, .043), patagonica = c(.099, .046),
+  lambda = c(.996, .401))
+
+mk <- function(pdfl, b, se) do.call(rbind, lapply(names(pdfl), function(v)
+  data.frame(Variable = v, `Coef R` = b[v], `Coef PDF` = pdfl[[v]][1],
+             `EE R` = se[v], `EE PDF` = pdfl[[v]][2],
+             Marca_coef = ifelse(abs(b[v] - pdfl[[v]][1]) > .0015, "⚠", "✔"),
+             Marca_EE = ifelse(abs(se[v] - pdfl[[v]][2]) > .0015, "⚠", "✔"), check.names = FALSE, row.names = NULL)))
+t_ols <- mk(pdf_ols, ct[, 1], ct[, 2])
+t_hk  <- mk(pdf_hk, h2$b, h2$se)
+kable(t_ols, digits = 4, caption = "Tabla 1, columna (I): MCO. (EE = error estándar robusto HC1)")
+kable(t_hk, digits = 4, caption = "Tabla 1, columna (II): Heckman en dos etapas")
+cat("Coeficientes de Heckman que difieren del PDF:", sum(t_hk$Marca_coef == "⚠"), "de", nrow(t_hk),
+    "| errores estándar de Heckman que difieren:", sum(t_hk$Marca_EE == "⚠"), "de", nrow(t_hk), "\n")
+```
+
+::: ok
+Los **coeficientes y errores estándar de MCO** de la Tabla 1 se reproducen (diferencias de $\pm$0,001 por redondeo, p. ej. `supc` 0,5315 y `agricultura` −0,0795 en R frente a 0,531 y −0,079 del PDF). N = 12.631 y $R^2$ = 0,418 también coinciden. Los **coeficientes de Heckman** (incluidos la constante 3,307 y $\lambda$ = 0,996) coinciden con el PDF, y N = 13.794.
+:::
+
+::: disc
+**DISCREPANCIA en los errores estándar de Heckman (Tabla 1, columna II).** Los coeficientes coinciden, pero los errores estándar del PDF son sistemáticamente **mayores** que los de la fórmula de Heckman-Greene (p. ej. constante 0,417 en el PDF frente a **`r round(h2$se["(Intercept)"], 3)`** en R; $\lambda$: 0,401 frente a **`r round(h2$se["lambda"], 3)`**). El resultado de R es idéntico al de `sampleSelection::selection(method = "2step")`, por lo que no es un problema de implementación en R. No pude determinar la causa sin Stata (el `.do` no usa ponderadores ni `robust` en esa estimación). **Consecuencia sobre el texto:** el PDF dice que $\lambda$ es significativo "al 5%" (0,996/0,401 = 2,5); con el error de R ($t$ = `r round(h2$b["lambda"]/h2$se["lambda"], 1)`) sería significativo al 1%. La conclusión (hay sesgo de selección) no cambia.
+:::
+
+```{r reg_hk, include=FALSE}
+reg("Ej. 1.1(b), Tabla 1 col. II", "Cifras", "Errores estándar de Heckman 2 etapas: el PDF reporta valores ≈ 1,5-2 veces mayores que la fórmula de Heckman-Greene (constante 0,417 vs 0,221; λ 0,401 vs 0,203). Coeficientes coinciden.")
+reg("Ej. 1.1(b), texto p. 5", "Texto", "λ se declara significativo al 5%; con los errores estándar de R lo es al 1% (la conclusión no cambia).")
+```
+
+::: disc
+**OBSERVACIONES metodológicas sobre el Heckman del examen (no son errores de cálculo, pero el texto no las menciona).**
+
+1. **Sin restricción de exclusión.** La ecuación de selección (`edad edad2 pric seci secc supi supc`) usa solo variables que ya están en la ecuación de salario. La identificación depende únicamente de la no linealidad de la razón de Mills (λ está muy colineal con los regresores) y, de hecho, aquí $\hat\rho$ = `r round(h2$rho, 2)` **> 1**, un valor fuera del rango admisible que delata el problema. El texto concluye "la estimación por MCO es sesgada" sin esta salvedad.
+2. **Qué es "no seleccionado".** Como `cat_ocup == 3` incluye a **`r sum(d1$ocupado == 0)` desocupados** (con ocupación anterior como asalariados), la muestra censurada son esos desocupados; los **`r sum(d1$ocupado == 1 & is.na(d1$lilaho))` ocupados sin salario horario válido** (`pp3e_tot = 0` o `pp08d1 = 0`) se descartan en lugar de tratarse como no observados.
+:::
+
+```{r reg_hk2, include=FALSE}
+reg("Ej. 1.1(b), Heckman", "Observación", "Sin restricción de exclusión (la selección usa solo regresores de la ecuación de salario; ρ̂ > 1). La muestra censurada son los desocupados de cat_ocup = 3.")
+```
+
+### Heckman por máxima verosimilitud (`heckman ..., vce(robust)`)
+
+El `.do` también estima el modelo por máxima verosimilitud, pero **el PDF no reporta esos resultados**: no hay nada que contrastar. Se reproduce solo para completar la réplica.
+
+```{r heckml}
+library(sampleSelection)
+hml <- tryCatch(selection(reformulate(zs, "obs"), f1, data = dh, method = "ml"), error = function(e) NULL)
+if (!is.null(hml)) {
+  se_rob <- tryCatch(sqrt(diag(sandwich::sandwich(hml))), error = function(e) NULL)
+  co <- coef(summary(hml))
+  cat("Heckman ML (sampleSelection): rho =", round(co["rho", 1], 3), "| sigma =", round(co["sigma", 1], 3), "| lnL =", round(as.numeric(logLik(hml)), 1), "\n")
+  print(round(co[grep("Mills|rho|sigma", rownames(co)), 1:2, drop = FALSE], 3))
+} else cat("No convergió.\n")
+```
+
+## 1.2 Descomposición de Oaxaca-Blinder
+
+Réplica manual de `oaxaca ..., by(mujer)`. **Convención de Stata:** el grupo 1 es el de `mujer = 0` (**hombres**) y el grupo 2 el de `mujer = 1` (mujeres); la "Diferencia" es $\bar y_{H}-\bar y_{M}$. Se usa `[w=pondiio]`, que en `oaxaca` equivale a **ponderador de frecuencia** (`fweight`): los errores estándar se calculan como si hubiera $\sum$`pondiio` = `r format(round(sum(d_ols$pondiio)), big.mark = ".", decimal.mark = ",")` observaciones independientes (no las 12.631 de la muestra). Errores estándar por método delta con regresoras estocásticas, suponiendo $\mathrm{Cov}(\bar x,\hat\beta)=0$.
+
+```{r oaxaca}
+xo <- setdiff(xs, "hombre")                        # el modelo de oaxaca no incluye `hombre`
+dd <- d_ols[!is.na(d_ols$mujer), ]
+Xo <- model.matrix(reformulate(xo), dd); yo <- dd$lilaho; wo <- dd$pondiio; go <- dd$mujer
+k <- ncol(Xo)
+
+wfit <- function(X, y, w) {
+  XtWX <- crossprod(X, w * X); b <- drop(solve(XtWX, crossprod(X, w * y))); e <- y - drop(X %*% b)
+  N <- sum(w); s2 <- sum(w * e^2) / (N - ncol(X))
+  list(b = b, V = s2 * solve(XtWX), xb = colSums(w * X) / N, Vx = cov.wt(X, w, method = "ML")$cov / N)
+}
+bd <- function(...) { L <- list(...); n <- sum(sapply(L, nrow)); M <- matrix(0, n, n); i <- 0
+  for (m in L) { j <- i + seq_len(nrow(m)); M[j, j] <- m; i <- i + nrow(m) }; M }
+delta <- function(f, theta, V) {
+  m <- f(theta)
+  J <- sapply(seq_along(theta), function(j) { e <- 1e-6 * max(1, abs(theta[j])); t2 <- theta; t2[j] <- t2[j] + e; (f(t2) - m) / e })
+  J <- matrix(J, nrow = length(m)); list(est = m, se = setNames(sqrt(diag(J %*% V %*% t(J))), names(m)))
+}
+# theta = (xb1, xb2, b1, b2 [, bref]); grupo 1 = hombres, grupo 2 = mujeres
+parts <- function(th, k, ref = c("g2", "g1", "ext")) {
+  x1 <- th[1:k]; x2 <- th[k + 1:k]; b1 <- th[2 * k + 1:k]; b2 <- th[3 * k + 1:k]
+  y1 <- sum(x1 * b1); y2 <- sum(x2 * b2)
+  c(y1 = y1, y2 = y2, dif = y1 - y2)
+}
+three <- function(th, k) { x1 <- th[1:k]; x2 <- th[k + 1:k]; b1 <- th[2 * k + 1:k]; b2 <- th[3 * k + 1:k]
+  c(parts(th, k), E = sum((x1 - x2) * b2), C = sum(x2 * (b1 - b2)), I = sum((x1 - x2) * (b1 - b2))) }
+two_ref <- function(th, k, bref) { x1 <- th[1:k]; x2 <- th[k + 1:k]
+  p <- parts(th, k); ex <- sum((x1 - x2) * bref); c(p, expl = ex, noexpl = unname(p["dif"]) - ex) }
+
+# --- (1) Three-fold sin Heckman ---
+g1 <- wfit(Xo[go == 0, ], yo[go == 0], wo[go == 0]); g2 <- wfit(Xo[go == 1, ], yo[go == 1], wo[go == 1])
+th0 <- c(g1$xb, g2$xb, g1$b, g2$b); V0 <- bd(g1$Vx, g2$Vx, g1$V, g2$V)
+r_three <- delta(function(t) three(t, k), th0, V0)
+# --- (3) Two-fold pooled: coeficientes de la regresión conjunta CON indicador de grupo (pooled de Stata) ---
+Xp <- cbind(Xo, mujer = go); pf <- wfit(Xp, yo, wo)
+bp <- pf$b[1:k]; Vp <- pf$V[1:k, 1:k]
+r_pool <- delta(function(t) two_ref(t[1:(4 * k)], k, t[4 * k + 1:k]), c(th0, bp), bd(V0, Vp))
+# comparación: pooled SIN indicador (para ver cuál reproduce el PDF)
+bp_sin <- wfit(Xo, yo, wo)$b; expl_sin <- sum((g1$xb - g2$xb) * bp_sin)
+
+# --- (2) y (4) con Heckman por grupo ---
+hg <- lapply(0:1, function(g) heck2(dh[dh$mujer == g, ], "lilaho", xo, zs, "obs"))
+nmk <- colnames(Xo)
+xbh <- lapply(0:1, function(g) { s <- dh[dh$mujer == g & dh$obs == 1, ]; M <- model.matrix(reformulate(xo), s)
+  list(xb = colMeans(M), Vx = cov(M) / nrow(M)) })
+bh <- lapply(hg, function(h) h$b[nmk]); Vh <- lapply(hg, function(h) h$V[nmk, nmk])
+thh <- c(xbh[[1]]$xb, xbh[[2]]$xb, bh[[1]], bh[[2]]); Vhh <- bd(xbh[[1]]$Vx, xbh[[2]]$Vx, Vh[[1]], Vh[[2]])
+r_three_h <- delta(function(t) three(t, k), thh, Vhh)
+r_disc <- delta(function(t) two_ref(t[1:(4 * k)], k, t[2 * k + 1:k]), thh, Vhh)     # weight(1): referencia = coef. de los hombres
+```
+
+```{r tabla23}
+pdf2 <- list(
+  three     = c(y1 = 5.062, y2 = 5.209, dif = -.147, E = -.196, C = .005, I = .044),
+  three_h   = c(y1 = 4.940, y2 = 5.014, dif = -.073, E = -.281, C = .113, I = .095),
+  pool      = c(y1 = 5.062, y2 = 5.209, dif = -.147, expl = -.172, noexpl = .025),
+  disc      = c(y1 = 4.940, y2 = 5.014, dif = -.073, expl = -.186, noexpl = .113))
+pdf2se <- list(
+  three   = c(0, 0, 0, .001, 0, .001), three_h = c(.050, .070, .086, .040, .079, .041),
+  pool    = c(0, 0, 0, 0, 0), disc = c(.050, .070, .086, .015, .079))
+lab <- c(y1 = "Ingreso Hombres", y2 = "Ingreso Mujeres", dif = "Diferencia", E = "Efecto características", C = "Efecto coeficientes",
+         I = "Interacción", expl = "Parte explicada", noexpl = "Parte no explicada")
+tab_o <- function(r, p, pse, titulo) {
+  df <- data.frame(Concepto = lab[names(p)], R = round(r$est[names(p)], 3), PDF = p, Dif = round(r$est[names(p)] - p, 3),
+                   `EE R` = round(r$se[names(p)], 3), `EE PDF` = pse, check.names = FALSE, row.names = NULL)
+  df$Marca <- ifelse(abs(df$Dif) > .0015, "⚠", "✔"); df$`Marca EE` <- ifelse(abs(df$`EE R` - df$`EE PDF`) > .0075, "⚠", "✔")
+  kable(df, caption = titulo) }
+tab_o(r_three,   pdf2$three,   pdf2se$three,   "Tabla 2 (I): Three-fold")
+tab_o(r_three_h, pdf2$three_h, pdf2se$three_h, "Tabla 2 (II): Three-fold Heckman")
+tab_o(r_pool,    pdf2$pool,    pdf2se$pool,    "Tabla 3 (I): Two-fold pooled")
+tab_o(r_disc,    pdf2$disc,    pdf2se$disc,    "Tabla 3 (II): Two-fold discrimination (weight(1) con Heckman)")
+cat("Parte explicada pooled SIN indicador de grupo:", round(expl_sin, 3), "→ no reproduce el −0,172 del PDF; CON indicador:", round(r_pool$est["expl"], 3), "→ sí.\n")
+```
+
+::: ok
+Las **tablas 2 y 3 se reproducen**: medias (5,062 / 5,209 y 4,940 / 5,014), diferencias (−0,147 y −0,073) y las cuatro descomposiciones coinciden con el PDF a tres decimales. Los errores estándar de los modelos sin Heckman coinciden. Los de los modelos con Heckman son entre 1,2 y 2 veces **menores** que los del PDF (p. ej. 0,033 frente a 0,070 en el ingreso de las mujeres), el mismo patrón que en la Tabla 1, columna II (los errores de la parte de selección del PDF son mayores que los de la fórmula de Heckman-Greene); además mi aproximación ignora la covarianza entre medias y coeficientes. Las estimaciones puntuales coinciden exactamente.
+:::
+
+::: disc
+**ERROR / SOBREINTERPRETACIÓN en el texto de 1.2 (p. 7).**
+
+1. **Significatividad artificial.** Los errores estándar de "(0,000)" de las columnas sin Heckman (incluido el efecto coeficientes de 0,005, "significativo" al 1%, y la parte no explicada de 0,025) son consecuencia de que `[w=pondiio]` en `oaxaca` se trata como `fweight`: la muestra efectiva pasa de **`r format(nrow(dd), big.mark=".", decimal.mark=",")`** observaciones a **`r format(round(sum(wo)), big.mark=".", decimal.mark=",")`** (suma de los factores de expansión). El texto concluye "hay evidencia a favor de discriminación salarial hacia las mujeres" apoyándose en esa significatividad. Con una inferencia correcta (diseño muestral o ponderadores `pweight`) esos efectos de 0,5 y 2,5 puntos logarítmicos no serían significativos de forma tan contundente.
+2. **El signo de la brecha.** En ambas especificaciones sin Heckman la media del log del salario horario de las **mujeres (5,209) es mayor que la de los hombres (5,062)**: la "Diferencia" de −0,147 significa que los *hombres* ganan menos por hora, no más. El texto habla de "menores salarios que recibirían las mujeres" (enunciado) y "las mujeres son peor remuneradas que los hombres" (cierre del primer párrafo de resultados); lo que muestra la tabla es que las mujeres tienen mejores características (efecto características = −0,196) y que el residuo no explicado (+0,005 / +0,025) favorece a los hombres, pero no compensa esa diferencia. Debería aclararse.
+3. **"Salarios promedios predichos".** En el modelo sin Heckman son simplemente las medias muestrales ponderadas del log del salario (igual a $\bar x'\hat\beta$ en MCO con constante); solo en el modelo con Heckman son realmente predicciones $\bar x'\hat\beta$ (sin el término de selección), por eso bajan a 4,940 y 5,014.
+:::
+
+```{r reg_oax, include=FALSE}
+reg("Ej. 1.2, texto p. 7", "Texto/inferencia", "Errores estándar '(0,000)' porque oaxaca trata [w=pondiio] como fweight (N efectivo ≈ 6,9 millones); la 'significatividad' de 0,005 y 0,025 se apoya en eso.")
+reg("Ej. 1.2, texto p. 7", "Texto", "El texto habla de mujeres 'peor remuneradas', pero la media del log-salario de las mujeres (5,209) es mayor que la de los hombres (5,062); la diferencia −0,147 es H − M.")
+```
+
+# Ejercicio 2
+
+## 2.1 y 2.2 Argumentos conceptuales (texto)
+
+Sin código en el `.do`. Verificaciones posibles con los datos del examen se limitan a 2.3. Del texto no pude constatar con certeza datos externos (p. ej. "29 puntos porcentuales entre 1974 y 2003", "alrededor del 60% desde 1995"): quedan **sin verificar** (se requieren las fuentes citadas por el docente).
+
+## 2.3 Modelo probit de participación (`prepara_base_3.do`)
+
+```{r datos3}
+d3 <- base |>
+  filter(!(nro_hogar %in% c(51, 71))) |>                 # sin servicio doméstico en hogares ni pensionistas
+  filter(!(estado %e% 0)) |>                             # sin entrevistas individuales no realizadas
+  group_by(codusu, nro_hogar) |> mutate(id = cur_group_id()) |> ungroup() |>
+  mutate(ocupado = as.numeric(estado %e% 1), desocupado = as.numeric(estado %e% 2), activo = as.numeric(estado %e% c(1, 2)),
+         hombre = as.numeric(ch04 %e% 1), edad = ch06,
+         edad_15_34 = as.numeric(edad >= 15 & edad <= 34), edad_35_44 = as.numeric(edad >= 35 & edad <= 44), edad_45_60 = as.numeric(edad >= 45 & edad <= 60),
+         prii = as.numeric(nivel_ed %e% c(1, 7)), pric = as.numeric(nivel_ed %e% 2), seci = as.numeric(nivel_ed %e% 3),
+         secc = as.numeric(nivel_ed %e% 4), supi = as.numeric(nivel_ed %e% 5), supc = as.numeric(nivel_ed %e% 6)) |>
+  filter(prii + pric + seci + secc + supi + supc == 1) |>
+  mutate(conyuge = as.numeric(ch03 %e% 2)) |>
+  group_by(id) |>
+  mutate(no_conyuge = min(as.numeric(conyuge == 0)),
+         conyuge_desocupado = max(as.numeric(conyuge == 1 & desocupado == 1)),
+         conyuge_inactivo = max(as.numeric(conyuge == 1 & activo == 0)),
+         menor_1 = max(as.numeric(edad == -1)), de_1_a_2 = max(as.numeric(edad %in% c(1, 2))),
+         de_3_a_17 = max(as.numeric(edad >= 3 & edad <= 17)), hijos = sum(ch03 %e% 3), adultos = max(as.numeric(edad > 55))) |>
+  ungroup() |>
+  filter(edad >= 15 & edad <= 60) |>                      # recién ahora se restringe a 15-60
+  filter(!(v5_m %e% -9)) |>
+  group_by(id) |> mutate(transf = sum(v5_m, na.rm = TRUE)) |> ungroup() |>
+  mutate(itf_neto = itf - transf)
+cat("Observaciones 15-60 años:", nrow(d3), "\n")
+```
+
+### Tabla 4 — estadísticas descriptivas
+
+`tabstat ... [w=pondera]` usa ponderadores analíticos (`aweight`): media ponderada y desvío con los pesos normalizados a la muestra.
+
+```{r tabla4}
+wm  <- function(x, w) sum(w * x) / sum(w)
+wsd <- function(x, w) { n <- length(x); w2 <- w * n / sum(w); m <- wm(x, w); sqrt(sum(w2 * (x - m)^2) / (n - 1)) }
+vv <- c(hombre = "Hombre", edad = "Edad", prii = "Primario incompleto", pric = "Primario completo", seci = "Secundario incompleto",
+        secc = "Secundario completo", supi = "Superior incompleto", supc = "Superior completo", menor_1 = "Presencia menores de 1 año",
+        adultos = "Presencia adultos mayores")
+part <- 100 * prop.table(tapply(d3$pondera, d3$activo, sum))
+pdf4 <- list(hombre = c(55.27, 49.72, 34.35, 47.49), edad = c(38.17, 11.55, 29.58, 14.32), prii = c(.03, .17, .06, .24), pric = c(.12, .32, .11, .31),
+             seci = c(.17, .38, .39, .49), secc = c(.29, .45, .18, .38), supi = c(.16, .36, .21, .41), supc = c(.23, .42, .05, .21),
+             menor_1 = c(3.92, 19.42, 4.54, 20.83), adultos = c(31.25, 46.35, 34.84, 47.65))
+esc <- c(hombre = 100, menor_1 = 100, adultos = 100)      # variables que el PDF muestra multiplicadas por 100
+fila <- function(v) { e <- if (v %in% names(esc)) 100 else 1
+  s1 <- d3[d3$activo == 1, ]; s0 <- d3[d3$activo == 0, ]
+  r <- c(wm(s1[[v]], s1$pondera), wsd(s1[[v]], s1$pondera), wm(s0[[v]], s0$pondera), wsd(s0[[v]], s0$pondera)) * e
+  p <- pdf4[[v]]; tol <- if (v == "edad" || e == 100) .0151 else .0051
+  data.frame(Variable = vv[v], `R: Act. media` = r[1], `PDF` = p[1], `R: Act. DE` = r[2], `PDF ` = p[2],
+             `R: Inac. media` = r[3], `PDF  ` = p[3], `R: Inac. DE` = r[4], `PDF   ` = p[4],
+             Marca = ifelse(any(abs(r - p) > tol), "⚠", "✔"), check.names = FALSE, row.names = NULL) }
+t4 <- do.call(rbind, lapply(names(vv), fila))
+s1 <- d3[d3$activo == 1, ]; s0 <- d3[d3$activo == 0, ]
+t4b <- data.frame(Variable = c("Ingreso total familiar neto", "Transferencias hogar"),
+  `R: Act. media` = c(wm(s1$itf_neto, s1$pondih), wm(s1$transf, s1$pondii)), PDF = c(58103.48, 850.30),
+  `R: Act. DE` = c(wsd(s1$itf_neto, s1$pondih), wsd(s1$transf, s1$pondii)), `PDF ` = c(50348.44, 2227.71),
+  `R: Inac. media` = c(wm(s0$itf_neto, s0$pondih), wm(s0$transf, s0$pondii)), `PDF  ` = c(47608.58, 1368.40),
+  `R: Inac. DE` = c(wsd(s0$itf_neto, s0$pondih), wsd(s0$transf, s0$pondii)), `PDF   ` = c(48371.65, 2975.70), check.names = FALSE)
+t4b$Marca <- ifelse(abs(t4b[, 2] / t4b[, 3] - 1) > 5e-4 | abs(t4b[, 4] / t4b[, 5] - 1) > 5e-4 | abs(t4b[, 6] / t4b[, 7] - 1) > 5e-4 | abs(t4b[, 8] / t4b[, 9] - 1) > 5e-4, "⚠", "✔")
+kable(rbind(data.frame(Variable = "Participación (%)", `R: Act. media` = part["1"], PDF = 69.80, `R: Act. DE` = NA, `PDF ` = NA,
+                       `R: Inac. media` = part["0"], `PDF  ` = 30.29, `R: Inac. DE` = NA, `PDF   ` = NA,
+                       Marca = ifelse(abs(part["0"] - 30.29) > .0051, "⚠", "✔"), check.names = FALSE), t4), digits = 2, caption = "Tabla 4 (parte 1)", row.names = FALSE)
+kable(t4b, digits = 2, caption = "Tabla 4 (parte 2): ingresos y transferencias (ponderadores pondih y pondii)", row.names = FALSE)
+cat("Hombre, activos (4 decimales):", round(wm(s1$hombre, s1$pondera), 4), "(PDF 0,5527)\n")
+```
+
+::: ok
+Todas las filas de la Tabla 4 se reproducen, salvo las diferencias que se detallan abajo. Cerca del 70% de la población de 15 a 60 es activa (69,80%), los activos son más educados y de más edad, y los inactivos tienen más menores de 1 año y adultos mayores en el hogar, menor ingreso y más transferencias: **el texto de las viñetas (p. 11) es correcto.**
+:::
+
+::: disc
+**ERRORES de presentación en la Tabla 4 (p. 12).**
+
+1. **Participación no suma 100.** El PDF muestra 69,80 (activos) y **30,29** (inactivos): suman 100,09. El valor correcto es **`r sprintf("%.2f", part["0"])`** (= 100 − 69,80). Es un error de tipeo en el PDF.
+2. **Escalas mezcladas.** `Hombre` (55,27), `Presencia menores de 1 año` (3,92) y `Presencia adultos mayores` (31,25) están multiplicadas por 100 (porcentaje), mientras que las dummies de nivel educativo se muestran en proporción (0,03; 0,12...). Una misma magnitud (proporción de una dummy) aparece con dos escalas en la misma tabla.
+3. **Pequeñas diferencias numéricas.** `Hombre` activos: R da 55,28 y el PDF 55,27 (proporción `r round(wm(s1$hombre, s1$pondera), 5)`); `Secundario incompleto` inactivos: R da `r round(wm(s0$seci, s0$pondera), 4)` (0,40 al redondear) y el PDF 0,39. El desvío del ingreso familiar neto de los activos difiere en `r sprintf("%.2f", wsd(s1$itf_neto, s1$pondih) - 50348.44)` pesos (0,002%). Son cuestiones de redondeo o del criterio de ponderación de `tabstat`; no cambian ninguna conclusión.
+4. **Transferencias.** `transf` suma `v5_m` solo de los miembros de **15 a 60 años** del hogar (el `keep if` se aplica *antes* del `egen`), y `itf_neto = itf − transf` resta esa suma parcial a un ingreso familiar *total* (que incluye a todos los miembros). La etiqueta "Transferencias hogar" del PDF sugiere el total del hogar. No es un error de réplica sino de definición.
+:::
+
+```{r reg_t4, include=FALSE}
+reg("Ej. 2.3, Tabla 4", "Cifras", "Participación: 69,80 + 30,29 = 100,09; el valor correcto de inactivos es 30,20.")
+reg("Ej. 2.3, Tabla 4", "Formato", "Escalas mezcladas: Hombre, menor_1 y adultos ×100; las dummies educativas en proporción.")
+reg("Ej. 2.3, Tabla 4 (prepara_base_3.do)", "Definición", "`transf` suma v5_m solo de miembros de 15-60 años y se resta a un itf que incluye a todos los miembros; no es 'transferencias del hogar'.")
+```
+
+### Tabla 5 — probit y efectos marginales
+
+`probit ... [w=pondiio], robust` con `[w=]` = `fweight`. Se implementa el probit por máxima verosimilitud con varianza robusta $V=H^{-1}\big(\sum_i w_i s_i s_i'\big)H^{-1}$ y los efectos marginales promedio de `margins, dydx(*)` (cambio discreto 0→1 para las dummies, derivada para las continuas), con errores estándar por método delta.
+
+```{r probit}
+vs <- c("hombre", "edad_15_34", "edad_45_60", "pric", "seci", "secc", "supi", "supc", "no_conyuge", "conyuge_desocupado",
+        "conyuge_inactivo", "menor_1", "de_1_a_2", "de_3_a_17", "hijos", "adultos", "itf_neto", "transf")
+dp <- d3[d3$pondiio > 0, ]                      # Stata descarta las observaciones con ponderador cero
+X <- cbind("(Intercept)" = 1, as.matrix(dp[, vs])); y <- dp$activo; w <- dp$pondiio
+fit <- glm.fit(X, y, weights = w, family = binomial("probit")); b <- fit$coefficients
+xb <- drop(X %*% b); p <- pnorm(xb); ph <- dnorm(xb)
+sc <- (y - p) / (p * (1 - p)) * ph; S <- X * sc
+lam <- ifelse(y == 1, ph / p, -ph / (1 - p)); Ho <- crossprod(X, w * X * (lam * (lam + xb)))
+Nw <- sum(w); Vb <- solve(Ho) %*% crossprod(S, w * S) %*% solve(Ho) * Nw / (Nw - 1); seb <- sqrt(diag(Vb))
+ame_f <- function(bb) sapply(vs, function(v) { j <- match(v, colnames(X))
+  if (v %in% c("hijos", "itf_neto", "transf")) sum(w * dnorm(drop(X %*% bb)) * bb[j]) / sum(w)
+  else { X1 <- X; X0 <- X; X1[, j] <- 1; X0[, j] <- 0; sum(w * (pnorm(drop(X1 %*% bb)) - pnorm(drop(X0 %*% bb)))) / sum(w) } })
+am <- ame_f(b); J <- sapply(seq_along(b), function(j) { e <- 1e-6 * max(1, abs(b[j])); b2 <- b; b2[j] <- b2[j] + e; (ame_f(b2) - am) / e })
+seam <- sqrt(diag(J %*% Vb %*% t(J)))
+cat("N probit =", nrow(dp), "(observaciones con pondiio > 0) de", nrow(d3), "individuos de 15-60 años\n")
+```
+
+```{r tabla5}
+pdf5 <- list(hombre = c(.720, .192), edad_15_34 = c(-.742, -.200), edad_45_60 = c(-.234, -.062), pric = c(.493, .120), seci = c(.056, .015),
+             secc = c(.828, .201), supi = c(.399, .099), supc = c(1.275, .273), no_conyuge = c(.156, .041), conyuge_desocupado = c(.247, .062),
+             conyuge_inactivo = c(.893, .262), menor_1 = c(.145, .037), de_1_a_2 = c(.300, .075), de_3_a_17 = c(-.071, -.019), hijos = c(-.076, -.020),
+             adultos = c(-.133, -.036), itf_neto = c(0, 0), transf = c(-0.0000001, -0.0000001))
+t5 <- do.call(rbind, lapply(vs, function(v) data.frame(Variable = v, `Probit R` = b[v], `Probit PDF` = pdf5[[v]][1], `EE R` = seb[v],
+  `Margins R` = am[v], `Margins PDF` = pdf5[[v]][2], `EE margins R` = seam[v],
+  Marca = ifelse(abs(b[v] - pdf5[[v]][1]) > .0015 | abs(am[v] - pdf5[[v]][2]) > .0015, "⚠", "✔"), check.names = FALSE, row.names = NULL)))
+t5 <- rbind(t5, data.frame(Variable = "(Intercept)", `Probit R` = b["(Intercept)"], `Probit PDF` = .505, `EE R` = seb["(Intercept)"],
+  `Margins R` = NA, `Margins PDF` = NA, `EE margins R` = NA, Marca = ifelse(abs(b["(Intercept)"] - .505) > .0015, "⚠", "✔"), check.names = FALSE))
+kable(t5, digits = 4, row.names = FALSE, caption = "Tabla 5: probit (I) y efectos marginales promedio (II)")
+cat("itf_neto: coef =", format(b["itf_neto"], digits = 3), "(EE", format(seb["itf_neto"], digits = 3), ") | transf: coef =", format(b["transf"], digits = 3),
+    "(EE", format(seb["transf"], digits = 3), ") — PDF: 0,000*** y -0,000***\n")
+```
+
+::: ok
+Las columnas del probit y de los efectos marginales se reproducen en 16 de las 18 variables y en la constante (0,505): `hombre` 0,720 / 0,192, tramos etarios, niveles educativos, cónyuge desocupado, menores, hijos y adultos mayores. Con ello el texto es correcto en que **ser hombre aumenta la probabilidad de participar en 19,2 pp** y en que la conclusión es que el género es relevante.
+:::
+
+::: disc
+**ERRORES de signo en la Tabla 5 (p. 13).**
+
+1. **`Ausencia de cónyuge en el hogar`** figura con **+0,156** (marginal +0,041) y **`Cónyuge inactivo`** con **+0,893** (marginal +0,262). En R (y con el mismo código del `.do`) los signos son **negativos**: **`r round(b["no_conyuge"],3)`** (marginal `r round(am["no_conyuge"],3)`) y **`r round(b["conyuge_inactivo"],3)`** (marginal `r round(am["conyuge_inactivo"],3)`). Es decir, en el PDF se perdió el signo menos en ambas filas. Es relevante porque el texto afirma que "todas las variables ... tienen los signos esperados": con signo positivo, tener un cónyuge inactivo *aumentaría* 26 pp la probabilidad de participar, lo opuesto al signo real.
+2. **`Transferencias`**. El PDF muestra "−0,000***" tanto para el coeficiente como para el marginal; en R el coeficiente es **positivo** (`r format(b["transf"], digits = 3)`). No pude determinar la causa de esa diferencia (el resto de las 17 filas coinciden con el mismo código). En todo caso, ambos coeficientes (`itf_neto`, `transf`) son del orden de $10^{-6}$ y la tabla, con tres decimales, solo muestra "0,000": las magnitudes no son interpretables. Conviene expresar esas variables en miles de pesos.
+:::
+
+::: bug
+**ERROR en el `.do` (ponderador del probit) que se traslada al PDF.** El probit usa `[w=pondiio]`, el ponderador de los **ocupados con ingreso en la ocupación principal**; vale cero para los ocupados que no declararon ingresos. En la muestra, `pondiio = 0` para **`r sum(d3$pondiio == 0)`** de las **`r nrow(d3)`** personas de 15 a 60 años (**`r round(100*mean(d3$pondiio[d3$activo==1] == 0),1)`%** de los activos y **`r round(100*mean(d3$pondiio[d3$activo==0] == 0),1)`%** de los inactivos). Stata los descarta, por lo que el probit estima la participación **solo sobre los activos que respondieron ingresos** (más todos los inactivos): la muestra de la Tabla 5 (N = `r nrow(dp)`) **no es la misma** que la de la Tabla 4 (N = `r nrow(d3)`, ponderada con `pondera`), y los activos sin dato de ingreso quedan subrepresentados frente a los inactivos. El ponderador adecuado para un modelo de participación es `pondera` (o `pondih`/`pondii`). Además, `[w=]` en `probit` es `fweight` (los errores estándar de 0,001 se calculan con ≈ `r format(round(sum(w)/1e6,1), decimal.mark=",")` millones de observaciones); un `pweight`/`svy` daría errores estándar mucho mayores.
+:::
+
+```{r reg_t5, include=FALSE}
+reg("Ej. 2.3, Tabla 5", "Cifras (signo)", "`no_conyuge` y `conyuge_inactivo` aparecen con signo positivo (+0,156 / +0,893; marginales +0,041 / +0,262); en R son negativos. El texto dice que todos los signos son los esperados.")
+reg("Ej. 2.3, Tabla 5", "Cifras", "Coeficiente de `transf`: el PDF muestra −0,000; en R es positivo (≈ 5e-6). Magnitudes no interpretables con 3 decimales.")
+reg("Ej. 2.3, Tabla 5 (Examen Final.do)", "Código → PDF", "El probit usa [w=pondiio] (ocupados con ingreso): pierde el ~10% de los activos sin dato de ingreso y usa fweight (EE ≈ 0,001). Muestra distinta de la Tabla 4 (que usa pondera).")
+```
+
+# Ejercicio 3
+
+## 3.1 Efectos de las instituciones laborales (texto)
+
+::: disc
+**Reparos conceptuales (p. 14-16).** *(Son observaciones sobre el razonamiento, no sobre cifras.)*
+
+1. En la discusión de Shapiro-Stiglitz se afirma que "la introducción de un salario mínimo **por encima del punto de equilibrio** disminuye el nivel de desempleo (aumenta el empleo)". En el modelo de salarios de eficiencia un salario mínimo vinculante que supere al de equilibrio (la intersección NSC-demanda) *reduce* el empleo, igual que en el modelo competitivo; el efecto favorable aparece cuando el mínimo se fija entre el salario competitivo y el de eficiencia, o por el canal de mayor productividad. El texto de la Figura 2 (el equilibrio competitivo con oferta inelástica y desempleo en P) apunta a lo segundo; la frase del primer párrafo es imprecisa.
+2. "Cuanto más elástica sea la demanda, mayores serán las reducciones del empleo ante pequeños aumentos del salario" es correcto; pero el párrafo siguiente cambia el marco (monopsonio) sin avisar que el efecto sobre el *desempleo* mostrado entre los puntos A y B (Figura 1) corresponde a un salario mínimo ya por encima del competitivo.
+:::
+
+```{r reg_31, include=FALSE}
+reg("Ej. 3.1, p. 15", "Texto (conceptual)", "Afirma que un salario mínimo por encima del equilibrio de Shapiro-Stiglitz reduce el desempleo; el efecto favorable requiere un mínimo entre el salario competitivo y el de eficiencia (o ganancias de productividad).")
+```
+
+## 3.2 Estudios empíricos: Card y Krueger (1994) y Bosch y Manacorda (2008)
+
+Del resumen de Card y Krueger (texto, sin código) no marco discrepancias. A continuación se replica la parte empírica con `Bosch&Manacorda.dta` (Figuras 3 a 6).
+
+```{r kde_funs}
+bm <- read_dta(paste0(dir_datos, "Bosch&Manacorda.dta"))
+# kdensity de Stata: 50 puntos de evaluación, ancho óptimo 0,9·min(DE, RIC/1,349)/N^(1/5)
+# Kernels de Stata: epanechnikov (escalado por raíz de 5), epan2 (Epanechnikov estándar), gaussian y triangle (1-|z|, |z|<1)
+Kst <- list(epanechnikov = function(z) ifelse(abs(z) < sqrt(5), .75 * (1 - z^2 / 5) / sqrt(5), 0),
+            epan2        = function(z) ifelse(abs(z) < 1, .75 * (1 - z^2), 0),
+            gaussian     = function(z) dnorm(z),
+            triangle     = function(z) ifelse(abs(z) < 1, 1 - abs(z), 0))
+bw_opt <- function(x) { x <- x[!is.na(x)]; q <- quantile(x, c(.25, .75), type = 2); 0.9 * min(sd(x), (q[2] - q[1]) / 1.349) / length(x)^.2 }
+kd <- function(x, kernel = "epanechnikov", h = NULL, n = 50) {
+  x <- x[!is.na(x)]; if (is.null(h)) h <- bw_opt(x)
+  g <- seq(min(x) - h, max(x) + h, length.out = n)     # grilla de 50 puntos (la extensión exacta del rango de Stata no pudo verificarse)
+  f <- sapply(g, function(a) sum(Kst[[kernel]]((a - x) / h)) / (length(x) * h))
+  list(x = g, y = f, h = h)
+}
+dplot <- function(l, ...) plot(l$x, l$y, type = "l", ylab = "Densidad", xlab = "Log del Salario", ...)
+x04 <- bm$wage_std_04s2
+```
+
+### Figura 3 — ancho de banda
+
+```{r fig3, fig.width=9, fig.height=6}
+h0 <- bw_opt(x04)
+cat("Ancho de banda óptimo h =", round(h0, 4), "(PDF 0,1049) · h/2 =", round(h0/2, 4), "(PDF 0,0525) · 2h =", round(2*h0, 4), "(PDF 0,2098)\n")
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+dplot(kd(x04), main = "Ancho de banda: Óptimo")
+dplot(kd(x04, h = h0 / 2), main = "Ancho de banda: Óptimo/2")
+dplot(kd(x04, h = h0 * 2), main = "Ancho de banda: Óptimo*2")
+```
+
+::: ok
+Los tres anchos de banda del PDF (0,1049; 0,0525; 0,2098) se reproducen, así como la descripción del texto: con menor $h$ la densidad es más ruidosa (menor sesgo, mayor varianza) y con $2h$ muy suave. La asimetría descripta (mínimo de la muestra a `r round(min(x04, na.rm=TRUE), 2)` frente a un máximo de `r round(max(x04, na.rm=TRUE), 2)`, con media ≈ 0) también es correcta.
+:::
+
+### Figura 4 — kernels
+
+```{r fig4, fig.width=9, fig.height=6}
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+dplot(kd(x04, "epanechnikov"), main = "Kernel Epanechnikov")
+dplot(kd(x04, "epan2"), main = "Kernel Epanechnikov Modificado")
+dplot(kd(x04, "gaussian"), main = "Kernel Gaussiano")
+dplot(kd(x04, "triangle"), main = "Kernel Triangular")
+```
+
+::: nota
+Las curvas replican el patrón descripto en el texto: Epanechnikov y Gaussiano suaves; Epanechnikov modificado y Triangular, más ruidosos (a igual $h$ tienen soporte menor). La grilla exacta de 50 puntos de `kdensity` no pudo verificarse sin Stata: los zigzags pueden diferir en detalle del PDF.
+:::
+
+### Figuras 5 y 6 — salario mínimo y distribución
+
+```{r fig56_calc}
+# Salarios mínimos tal como los toma el .do: `summarize` y r(mean) sobre TODA la base
+mm <- c(a93 = mean(bm$min_wage_std_93, na.rm = TRUE), a04 = mean(bm$min_wage_std_04s2, na.rm = TRUE),
+        m89 = mean(bm$min_wage_std_89, na.rm = TRUE), m01 = mean(bm$min_wage_std_01, na.rm = TRUE))
+# Salario mínimo de la zona B (zona = 2), la única que se grafica para México
+zb <- c(m89 = unique(bm$min_wage_std_89[bm$zona_89 %in% 2]), m01 = unique(bm$min_wage_std_01[bm$zona_01 %in% 2]))
+print(round(rbind(`.do (media de todas las zonas)` = mm[c("m89", "m01")], `Zona B (la graficada)` = zb), 4))
+```
+
+::: bug
+**ERROR en el `.do` (líneas del salario mínimo de México, Figuras 5 y 6).** Para Argentina hay un único salario mínimo por año y `summarize` devuelve el valor correcto (−0,916 en 1993 y −0,360 en 2004). Para México, `min_wage_std_89` y `min_wage_std_01` toman **un valor distinto por zona** (A, B, C) y el `.do` calcula `summarize ...; r(mean)` sobre **toda la base** (las tres zonas, ponderada por cantidad de observaciones), pero las densidades se grafican **solo para la zona B** (`zona == 2`). Las líneas rojas verticales quedan en **`r round(mm["m89"],3)`** (1989) y **`r round(mm["m01"],3)`** (2001) en lugar del salario mínimo de la zona B: **`r round(zb["m89"],3)`** y **`r round(zb["m01"],3)`**. La diferencia es pequeña (≈ 0,03 y 0,01 log-puntos) y no cambia las conclusiones, pero la línea no es el salario mínimo de la zona graficada.
+:::
+
+```{r reg_fig, include=FALSE}
+reg("Ej. 3.2, Figuras 5 y 6 (Examen Final.do)", "Código → PDF", "Las líneas del salario mínimo de México usan la media de las tres zonas (summarize sobre toda la base), pero se grafica solo la zona B. Zona B: −0,406 (1989) y −0,899 (2001); línea dibujada: −0,437 y −0,886.")
+```
+
+```{r fig5, fig.width=9, fig.height=4}
+d93 <- kd(bm$wage_std_93); d04 <- kd(bm$wage_std_04s2)
+m89 <- kd(bm$wage_std_89[bm$zona_89 %in% 2]); m01 <- kd(bm$wage_std_01[bm$zona_01 %in% 2])
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+plot(d93$x, d93$y, type = "l", ylim = range(d93$y, d04$y), main = "Argentina: 1993 vs. 2004", xlab = "Log del Salario", ylab = "Densidad")
+lines(d04$x, d04$y, lty = 2); abline(v = mm[c("a93", "a04")], col = "red")
+legend("topleft", c("1993", "2004"), lty = 1:2, bty = "n")
+plot(m89$x, m89$y, type = "l", ylim = range(m89$y, m01$y), main = "México: 1989 vs. 2001", xlab = "Log del Salario", ylab = "Densidad")
+lines(m01$x, m01$y, lty = 2); abline(v = mm[c("m89", "m01")], col = "red")
+legend("topleft", c("1989", "2001"), lty = 1:2, bty = "n")
+```
+
+```{r fig6, fig.width=9, fig.height=7}
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+pf <- function(x, f, mw, tit, l1 = "Formal", l2 = "Informal") {
+  a <- kd(x[f == 1]); b <- kd(x[f == 0]); plot(a$x, a$y, type = "l", ylim = range(a$y, b$y), main = tit, xlab = "Log del Salario", ylab = "Densidad")
+  lines(b$x, b$y, lty = 2); abline(v = mw, col = "red"); legend("topleft", c(l1, l2), lty = 1:2, bty = "n") }
+ok <- function(x, f) !is.na(x) & !is.na(f)
+pf(bm$wage_std_93[ok(bm$wage_std_93, bm$formal_93)], bm$formal_93[ok(bm$wage_std_93, bm$formal_93)], mm["a93"], "Argentina 1993")
+pf(bm$wage_std_04s2[ok(bm$wage_std_04s2, bm$formal_04s2)], bm$formal_04s2[ok(bm$wage_std_04s2, bm$formal_04s2)], mm["a04"], "Argentina 2004")
+s89 <- bm$zona_89 %in% 2 & ok(bm$wage_std_89, bm$formal_89); s01 <- bm$zona_01 %in% 2 & ok(bm$wage_std_01, bm$formal_01)
+pf(bm$wage_std_89[s89], bm$formal_89[s89], mm["m89"], "México 1989")
+pf(bm$wage_std_01[s01], bm$formal_01[s01], mm["m01"], "México 2001")
+```
+
+#### Verificación numérica de las afirmaciones del texto (p. 22-24)
+
+```{r afirmaciones}
+res <- function(x, f, mw, nombre) { x1 <- x[f == 1]; x0 <- x[f == 0]
+  data.frame(Caso = nombre, `DE formales` = sd(x1), `DE informales` = sd(x0), `Media formales` = mean(x1), `Media informales` = mean(x0),
+             `% formales < mín.` = 100 * mean(x1 < mw), `% informales < mín.` = 100 * mean(x0 < mw),
+             `% informales ±0,15 del mín.` = 100 * mean(abs(x0 - mw) < .15), `% formales ±0,15 del mín.` = 100 * mean(abs(x1 - mw) < .15), check.names = FALSE) }
+ra <- rbind(res(bm$wage_std_93[ok(bm$wage_std_93, bm$formal_93)], bm$formal_93[ok(bm$wage_std_93, bm$formal_93)], mm["a93"], "Argentina 1993"),
+            res(bm$wage_std_04s2[ok(bm$wage_std_04s2, bm$formal_04s2)], bm$formal_04s2[ok(bm$wage_std_04s2, bm$formal_04s2)], mm["a04"], "Argentina 2004"),
+            res(bm$wage_std_89[s89], bm$formal_89[s89], zb["m89"], "México 1989 (mín. zona B)"),
+            res(bm$wage_std_01[s01], bm$formal_01[s01], zb["m01"], "México 2001 (mín. zona B)"))
+kable(ra, digits = 2, row.names = FALSE)
+```
+
+::: ok
+Se confirman con los datos las afirmaciones cuantificables: (i) el salario mínimo *aumenta* en Argentina entre 1993 y 2004 (−0,916 → −0,360) y *disminuye* en México entre 1989 y 2001 (zona B: −0,406 → −0,899); (ii) los salarios de los informales argentinos son más dispersos en 2004 que en 1993 (DE 0,87 frente a 0,66); (iii) en 1993 los informales están algo más a la izquierda de los formales y en 2004 claramente más (medias −0,59 frente a 0,27); (iv) en México 2001 casi ningún formal gana menos que el mínimo (1,5%), pero sí una proporción apreciable de informales (15%); en 1989 hay más informales que formales por debajo y en torno al mínimo.
+:::
+
+::: disc
+**NO SE CONFIRMA / MATIZ (p. 23-24).**
+
+1. El texto dice que en México "la distribución de los salarios de los informales es **más desigual en 2001** que en 1989". Con el desvío estándar del log-salario estandarizado (zona B) pasa de **`r sprintf("%.2f", ra[3, "DE informales"])` (1989) a `r sprintf("%.2f", ra[4, "DE informales"])` (2001)**: no aumenta. Lo que sí cambia es la *forma* (más masa a la izquierda, ver Figura 6), de modo que la afirmación solo se sostiene en términos de asimetría/cola izquierda, no de dispersión, y las bases están truncadas a ±1,5 desvíos, lo que achata cualquier medida de dispersión.
+2. Para Argentina 2004 el texto dice que el mínimo es "operativo tanto para los trabajadores formales como para los informales". Con los datos, **`r sprintf("%.0f", ra[2, "% informales < mín."])`% de los informales y `r sprintf("%.0f", ra[2, "% formales < mín."])`% de los formales ganan menos que el mínimo**: más que operativo, el mínimo es incumplido por una mayoría de informales (aunque hay un agrupamiento de salarios a su alrededor, como dice el texto).
+:::
+
+```{r reg_fig56b, include=FALSE}
+reg("Ej. 3.2, texto p. 23-24", "Texto/cifras", "'Más desigual en 2001 que en 1989' (informales de México) no se refleja en el desvío estándar (0,59 → 0,57); sí en la asimetría izquierda.")
+reg("Ej. 3.2, texto p. 24", "Texto", "Argentina 2004: se dice que el mínimo es operativo para informales, pero ~60% de ellos gana menos que el mínimo (~12% de los formales).")
+```
+
+::: disc
+**ERROR en el pie de la Figura 6 (p. 24).** El título dice "(1989 **y 2004**)" para México; los paneles y el `.do` usan **1989 y 2001** (el texto de la p. 22 y el propio `.do` hablan de 2001). Debe decir "México (1989 y 2001)".
+:::
+
+```{r reg_fig6, include=FALSE}
+reg("Ej. 3.2, pie de la Figura 6 (p. 24)", "Texto", "Dice 'México (1989 y 2004)'; debe ser 1989 y 2001.")
+```
+
+# Ejercicio 4 (texto)
+
+Sin código. No se detectan errores de cifras. Observaciones menores de redacción: en 4.1 se cita a Heckman y Borjas (1980) con "*ocurrente dependence*" (corresponde *occurrence dependence*); en 4.3 se afirma que la curva NSC "se desplaza hacia la izquierda" cuando aumenta el seguro: es correcto solo si el eje horizontal es el empleo (la NSC se desplaza hacia arriba/izquierda); conviene explicitarlo.
+
+```{r reg_4, include=FALSE}
+reg("Ej. 4.1, p. 25", "Texto (redacción)", "'ocurrente dependence' debería ser 'occurrence dependence' (Heckman y Borjas, 1980).")
+```
+
+# Cuadro-resumen de errores y discrepancias
+
+```{r resumen}
+kable(registro, row.names = FALSE, caption = "Todas las discrepancias marcadas en este documento")
+```
+
+::: nota
+**Lo que sí se reproduce sin diferencias:** Tabla 1, columna I (MCO) completa; coeficientes de Heckman en dos etapas; Tablas 2 y 3 (Oaxaca-Blinder); Tabla 4 (salvo el error de tipeo de la participación y diferencias de redondeo); casi toda la Tabla 5; anchos de banda y formas de las Figuras 3 a 6.
+:::
