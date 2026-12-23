@@ -1,0 +1,367 @@
+---
+title: "Examen Final - Seminario de Stata (Maestría en Economía, UNLP)"
+subtitle: "Réplica en R de los `.do` y contraste con `Examen Final (R).pdf`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: false
+    code_folding: hide
+params:
+  guardar_dta: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "#>")
+suppressPackageStartupMessages({
+  library(haven); library(dplyr); library(collapse); library(knitr)
+})
+dir_datos <- if (dir.exists("Datos")) "Datos/" else ""
+```
+
+```{css, echo=FALSE}
+.disc {border-left: 6px solid #c0392b; background: #fdecea; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.disc::before {content: "⚠ DISCREPANCIA"; display: block; font-weight: bold; color: #c0392b; margin-bottom: 4px;}
+.bug {border-left: 6px solid #8e1b10; background: #f9d6d2; padding: 8px 14px; margin: 12px 0; border-radius: 3px;}
+.bug::before {content: "⛔ ERROR EN EL CÓDIGO (.do)"; display: block; font-weight: bold; color: #8e1b10; margin-bottom: 4px;}
+.ok {border-left: 6px solid #27ae60; background: #eafaf1; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.ok::before {content: "✔ COINCIDE"; display: block; font-weight: bold; color: #27ae60; margin-bottom: 2px;}
+.nota {border-left: 6px solid #2980b9; background: #eaf2f8; padding: 6px 14px; margin: 10px 0; border-radius: 3px;}
+.nota::before {content: "ℹ NOTA"; display: block; font-weight: bold; color: #2980b9; margin-bottom: 2px;}
+```
+
+::: nota
+Cada sección replica en R un `.do` de la carpeta `Datos/`. Los valores de `Examen Final (R).pdf` están cargados a mano y se comparan redondeando la réplica a dos decimales: ✔ coincide, ⚠ difiere. La réplica sigue el código **tal como está escrito**, incluidos sus errores; la sección final muestra cuánto cambian los resultados al corregirlos. Las bases que Stata guardó (`arg2015t2.dta` y `arg2015t2_resumida.dta`) se usan para verificar la construcción de los datos.
+:::
+
+```{r helpers}
+# Quita las etiquetas de valor de Stata, dejando los códigos numéricos
+sin_etiquetas <- function(d) mutate(d, across(where(is.labelled), ~ as.numeric(unclass(.x))))
+
+# Tabla de comparación R vs PDF (una fila por celda)
+comparar <- function(r, pdf) {
+  celdas <- expand.grid(Fila = rownames(pdf), Columna = colnames(pdf), stringsAsFactors = FALSE)
+  out <- data.frame(celdas, R = as.vector(r), PDF = as.vector(pdf))
+  out$Dif   <- out$R - out$PDF
+  out$Marca <- ifelse(round(out$R, 2) == out$PDF, "✔", "⚠")
+  if (ncol(pdf) == 1) out$Columna <- NULL
+  out
+}
+mostrar <- function(x, titulo, digits = 3) kable(x, caption = titulo, digits = digits, row.names = FALSE)
+
+# Media (ponderada si se pasa w) por grupo, omitiendo faltantes como Stata
+media <- function(x, g, w = NULL) fmean(x, g = g, w = w)
+
+# Primas salariales por fila (grupo de edad, región o total) con medias ponderadas
+primas <- function(d, por) {
+  ok <- !is.na(d$grupo_c) & !is.na(por)
+  g  <- interaction(por[ok], factor(d$grupo_c[ok], levels = 1:3), sep = "|")
+  m  <- matrix(media(d$salario[ok], g, d$pondera[ok]), ncol = 3,
+               dimnames = list(levels(droplevels(factor(por[ok]))), NULL))
+  res <- cbind(m[, 3] / m[, 1], m[, 3] / m[, 2], m[, 2] / m[, 1])
+  dimnames(res) <- list(rownames(m), nombres_primas)
+  res
+}
+nombres_primas <- c("Calificados / No Calificados", "Calificados / Semi Calificados",
+                    "Semi Calificados / No Calificados")
+niveles <- c("Primario Incompleto / Sin Instrucción", "Primario Completo", "Secundario Incompleto",
+             "Secundario Completo", "Superior Universitario Incompleto", "Superior Universitario Completo")
+grupos  <- c("No Calificados", "Semi Calificados", "Calificados")
+edades  <- c("[25,35]", "[36,45]", "[46,55]")
+regiones <- c("GBA", "NOA", "NEA", "Cuyo", "Pampeana", "Patagónica")
+tabla_prima <- function(m) kable(m, digits = 4)
+```
+
+# Ejercicio 1: `master.do`
+
+`master.do` fija la carpeta de trabajo y ejecuta `prepara_base.do`, `educacion_salario.do` y `prima_salarial.do`. En R, este documento cumple ese papel: los tres pasos se ejecutan en orden y las rutas son relativas.
+
+::: nota
+`master.do` usa una ruta absoluta (`G:/Mi unidad/...`), por lo que solo corre en la computadora del autor si no se edita la línea `local disco`.
+:::
+
+# Ejercicio 2: `prepara_base.do`
+
+## 2.a Unión de individuos y hogares
+
+```{r merge}
+indiv <- sin_etiquetas(read_dta(paste0(dir_datos, "Individual_t215.dta")))
+hogar <- sin_etiquetas(read_dta(paste0(dir_datos, "Hogar_t215.dta")))
+claves <- c("CODUSU", "nro_hogar")
+
+# merge m:1: las variables comunes se toman de la base de individuos (master)
+hogar <- hogar[, c(claves, setdiff(names(hogar), names(indiv)))]
+unida <- full_join(mutate(indiv, en_ind = TRUE), mutate(hogar, en_hog = TRUE),
+                   by = claves, relationship = "many-to-one")
+merge_ <- with(unida, ifelse(is.na(en_hog), 1L, ifelse(is.na(en_ind), 2L, 3L)))
+table(`_merge` = merge_)
+```
+
+## 2.b a 2.f Variables, filtros e identificadores
+
+```{r prepara}
+base <- unida |>
+  select(CODUSU, nro_hogar, componente, region, pondera, ch04, ch06, nivel_ed, estado, pp3e_tot, p21) |>
+  filter(!nro_hogar %in% c(51, 71))                       # 2.c
+
+g <- GRP(base, ~ CODUSU + nro_hogar)                      # grupos ordenados, como egen group()
+base <- base |>
+  mutate(id = g$group.id,                                 # 2.d
+         miembros = fnobs(componente, g, TRA = "replace_fill")) |>   # 2.e
+  select(id, CODUSU, nro_hogar, componente, miembros, pondera, ch04, ch06, region,
+         nivel_ed, estado, p21, pp3e_tot) |>              # 2.f
+  arrange(id, componente)
+
+c(observaciones = nrow(base), hogares = g$N.groups, eliminadas = nrow(unida) - nrow(base))
+```
+
+```{r verifica1}
+stata1 <- sin_etiquetas(read_dta(paste0(dir_datos, "arg2015t2.dta")))
+# Compara columna por columna, ignorando atributos de Stata
+iguales <- function(a, b, vars) vapply(vars, function(v)
+  isTRUE(all.equal(as.vector(a[[v]]), as.vector(b[[v]]), check.attributes = FALSE, tolerance = 1e-6)), logical(1))
+ver1 <- iguales(arrange(base, id, componente), arrange(stata1, id, componente), names(stata1))
+ver1
+```
+
+```{r, echo=FALSE, results='asis'}
+cat(if (all(ver1) && nrow(base) == nrow(stata1))
+  "::: ok\nLa base construida en R es igual a `arg2015t2.dta` en todas las variables.\n:::\n" else
+  "::: disc\nLa base construida en R **no** es igual a `arg2015t2.dta`.\n:::\n")
+```
+
+# Ejercicio 3: `educacion_salario.do`
+
+## 3.b Restricción de edad
+
+::: bug
+El `.do` escribe `keep if (ch06>=25 | ch06<=55)`. Con **o** (`|`) la condición es verdadera para cualquier edad, así que **no se elimina ninguna observación**. La consigna pide individuos de 25 a 55 años: debía ser `keep if (ch06>=25 & ch06<=55)`. El error afecta las Tablas 1, 2, 3, 4 y 6 del PDF (la Tabla 5 no cambia porque `gedad` ya limita las edades).
+:::
+
+```{r educ}
+educ <- base |> filter(ch06 >= 25 | ch06 <= 55)           # réplica literal del .do
+c(antes = nrow(base), despues = nrow(educ), edad_min = min(educ$ch06), edad_max = max(educ$ch06))
+```
+
+## 3.c a 3.f Construcción de variables
+
+```{r variables}
+educ <- educ |>
+  mutate(
+    gedad      = case_when(between(ch06, 25, 35) ~ 1, between(ch06, 36, 45) ~ 2, between(ch06, 46, 55) ~ 3),
+    ocupado    = as.numeric(estado == 1),
+    salario    = p21 / (pp3e_tot * 4),
+    salario    = ifelse(is.finite(salario), salario, NA),   # Stata: división por cero = faltante
+    nivel_educ = ifelse(nivel_ed == 7, 1, nivel_ed)
+  )
+
+stata2 <- sin_etiquetas(read_dta(paste0(dir_datos, "arg2015t2_resumida.dta")))
+ver2 <- iguales(arrange(educ, id, componente), arrange(stata2, id, componente),
+                c("gedad", "ocupado", "salario", "nivel_educ"))
+ver2
+```
+
+```{r, echo=FALSE, results='asis'}
+cat(if (all(ver2) && nrow(educ) == nrow(stata2)) paste0(
+  "::: ok\nLas variables creadas en R son iguales a las de `arg2015t2_resumida.dta`. ",
+  "Esa base tiene ", format(nrow(stata2), big.mark = "."), " observaciones, con todas las edades: confirma el error de 3.b.\n:::\n") else
+  "::: disc\nLas variables creadas en R **no** son iguales a las de `arg2015t2_resumida.dta`.\n:::\n")
+```
+
+## 3.f Tabla 1: salario horario promedio por nivel educativo
+
+```{r t1}
+t1_sin <- media(educ$salario, educ$nivel_educ)                 # lo que hace el .do
+t1_pon <- media(educ$salario, educ$nivel_educ, educ$pondera)   # lo que pide la consigna
+pdf1 <- matrix(c(33.95, 38.73, 37.45, 46.71, 54.11, 76.07), dimnames = list(niveles, "Media"))
+
+mostrar(comparar(t1_sin, pdf1), "Tabla 1 según el .do (sin ponderar) vs PDF")
+mostrar(comparar(t1_pon, pdf1), "Tabla 1 ponderada vs PDF")
+```
+
+::: bug
+La consigna pide usar ponderadores, pero el `.do` ejecuta `table nivel_educ, statistic(mean salario)` sin `[weight=pondera]`.
+:::
+
+::: disc
+La Tabla 1 del PDF **no sale del `.do` entregado**: las seis cifras difieren de la media simple y coinciden con la media **ponderada**. El PDF se generó con una versión del comando distinta de la que figura en el archivo.
+:::
+
+::: disc
+**Texto del PDF:** "a medida que el nivel educativo aumenta, el salario horario promedio de los ocupados es mayor". No es cierto para sus propias cifras: Secundario Incompleto (37,45) es menor que Primario Completo (38,73).
+:::
+
+## 3.g Tabla 2: tasa de ocupación por nivel educativo
+
+```{r t2}
+t2 <- media(educ$ocupado, educ$nivel_educ, educ$pondera)
+pdf2 <- matrix(c(.07, .49, .35, .63, .53, .79), dimnames = list(niveles, "Media"))
+mostrar(comparar(t2, pdf2), "Tabla 2: R vs PDF")
+```
+
+::: ok
+Las seis cifras coinciden.
+:::
+
+::: disc
+**Texto del PDF:** "a medida que el nivel educativo aumenta, la tasa de ocupación es mayor". La tabla no es monótona: cae de 0,49 a 0,35 (Secundario Incompleto) y de 0,63 a 0,53 (Universitario Incompleto).
+:::
+
+::: disc
+La tasa de 0,07 en Primario Incompleto se debe al error de 3.b: la muestra incluye niños, que cuentan como "No Ocupado". Con la muestra de 25 a 55 años es `r format(round(media(educ$ocupado[between(educ$ch06, 25, 55)], educ$nivel_educ[between(educ$ch06, 25, 55)], educ$pondera[between(educ$ch06, 25, 55)])[["1"]], 2), decimal.mark = ",")`.
+:::
+
+```{r guardar, eval=params$guardar_dta}
+# 3.h: se usa el sufijo _R para no sobrescribir las bases generadas por Stata
+write_dta(base, paste0(dir_datos, "arg2015t2_R.dta"))
+write_dta(educ, paste0(dir_datos, "arg2015t2_resumida_R.dta"))
+```
+
+# Ejercicio 4: `prima_salarial.do`
+
+```{r grupos}
+educ <- educ |>
+  mutate(grupo_c = case_when(ocupado == 1 & nivel_educ <= 3 ~ 1,
+                             ocupado == 1 & nivel_educ == 4 ~ 2,
+                             ocupado == 1 & nivel_educ >= 5 ~ 3))
+```
+
+## 4.c y 4.d Tabla 3: salario por calificación
+
+```{r t3}
+t3 <- media(educ$salario[!is.na(educ$grupo_c)], educ$grupo_c[!is.na(educ$grupo_c)],
+            educ$pondera[!is.na(educ$grupo_c)])
+w_nc <- t3[["1"]]; w_sc <- t3[["2"]]; w_c <- t3[["3"]]
+pdf3 <- matrix(c(37.66, 46.71, 67.64), dimnames = list(grupos, "Media"))
+mostrar(comparar(t3, pdf3), "Tabla 3: R vs PDF")
+```
+
+::: ok
+Las tres cifras coinciden y el texto del PDF es correcto.
+:::
+
+## 4.e Tabla 4: primas salariales
+
+```{r t4}
+prima1 <- matrix(c(w_c / w_nc, w_c / w_sc, w_sc / w_nc), 1,
+                 dimnames = list("Prima salarial promedio", nombres_primas))
+tabla_prima(prima1)
+pdf4 <- prima1; pdf4[] <- c(1.80, 1.45, 1.24)
+mostrar(comparar(prima1, pdf4), "Tabla 4: R vs PDF")
+```
+
+::: ok
+Las tres primas coinciden.
+:::
+
+::: nota
+El texto dice que "cuanto mayor es la calificación [...] la prima salarial promedio es mayor". Las tres primas son mayores que 1, pero comparan pares distintos; la tabla muestra que el salario crece con la calificación, no que "la prima" crezca.
+:::
+
+## 4.f Tabla 5: primas por grupo de edad
+
+```{r t5}
+prima2 <- primas(educ, educ$gedad)
+rownames(prima2) <- edades
+tabla_prima(prima2)
+pdf5 <- matrix(c(1.74, 1.80, 1.94,  1.37, 1.44, 1.55,  1.27, 1.24, 1.25), 3, dimnames = dimnames(prima2))
+mostrar(comparar(prima2, pdf5), "Tabla 5: R vs PDF")
+```
+
+::: ok
+Las nueve cifras coinciden. La lectura del PDF es correcta: las dos primas de los calificados crecen con la edad y la de "Semi / No Calificados" no.
+:::
+
+## 4.g Tabla 6: primas por región
+
+```{r t6}
+educ <- educ |> mutate(region = ifelse(region %in% 40:44, region - 38, region))  # 1 a 6
+prima3 <- primas(educ, educ$region)
+rownames(prima3) <- regiones
+tabla_prima(prima3)
+pdf6 <- matrix(c(1.84, 1.95, 1.91, 2.12, 1.64, 1.72,
+                 1.49, 1.62, 1.57, 1.66, 1.28, 1.35,
+                 1.23, 1.21, 1.21, 1.28, 1.27, 1.28), 6, dimnames = dimnames(prima3))
+mostrar(comparar(prima3, pdf6), "Tabla 6: R vs PDF")
+```
+
+::: ok
+Las dieciocho cifras coinciden.
+:::
+
+::: disc
+**Texto del PDF:** las mayores primas están en Cuyo "excepto en el caso de Semi Calificados vs. No Calificados". Con las cifras sin redondear, Cuyo (`r format(round(prima3["Cuyo", 3], 4), decimal.mark = ",")`) también supera a Patagónica (`r format(round(prima3["Patagónica", 3], 4), decimal.mark = ",")`) en esa columna. La excepción surge de leer el empate aparente en 1,28.
+:::
+
+# Resultados con el código corregido
+
+Esta sección no forma parte de los `.do`. Aplica dos correcciones pedidas por la consigna: edad entre 25 y 55 años (`&`) y ponderadores en la Tabla 1.
+
+```{r corregido}
+corr <- educ |> filter(between(ch06, 25, 55))
+nrow(corr)
+
+gc_ok <- !is.na(corr$grupo_c)
+c_t3 <- media(corr$salario[gc_ok], corr$grupo_c[gc_ok], corr$pondera[gc_ok])
+c_t4 <- matrix(c(c_t3[["3"]] / c_t3[["1"]], c_t3[["3"]] / c_t3[["2"]], c_t3[["2"]] / c_t3[["1"]]), 1,
+               dimnames = dimnames(prima1))
+c_t5 <- primas(corr, corr$gedad);  rownames(c_t5) <- edades
+c_t6 <- primas(corr, corr$region); rownames(c_t6) <- regiones
+
+lado <- function(fila, pdf, corregido) data.frame(Fila = fila, PDF = as.vector(pdf),
+  Corregido = as.vector(corregido), Cambio = as.vector(corregido) - as.vector(pdf))
+largo <- function(pdf, corregido) {
+  celdas <- expand.grid(Fila = rownames(pdf), Columna = colnames(pdf))
+  data.frame(celdas, PDF = as.vector(pdf), Corregido = as.vector(corregido),
+             Cambio = as.vector(corregido) - as.vector(pdf))
+}
+mostrar(lado(niveles, pdf1, media(corr$salario, corr$nivel_educ, corr$pondera)), "Tabla 1 corregida", 2)
+mostrar(lado(niveles, pdf2, media(corr$ocupado, corr$nivel_educ, corr$pondera)), "Tabla 2 corregida", 2)
+mostrar(lado(grupos, pdf3, c_t3), "Tabla 3 corregida", 2)
+mostrar(largo(pdf4, c_t4), "Tabla 4 corregida", 2)
+mostrar(largo(pdf5, c_t5), "Tabla 5 corregida (sin cambios)", 2)
+mostrar(largo(pdf6, c_t6), "Tabla 6 corregida", 2)
+```
+
+::: nota
+Con la muestra correcta, las Tablas 1 y 2 **sí son monótonas**: las dos frases cuestionadas en el Ejercicio 3 pasan a ser válidas. En la Tabla 6, Cuyo conserva la mayor prima en las dos primeras columnas, pero en "Semi / No Calificados" la mayor es Patagónica.
+:::
+
+## Otros problemas de datos (no corregidos arriba)
+
+```{r calidad}
+ocup <- corr$ocupado == 1
+kable(data.frame(
+  Caso = c("Ocupados con horas = 999 (no sabe / no responde)",
+           "Ocupados con 0 horas (salario faltante)",
+           "Ocupados con ingreso 0 y horas válidas (salario = 0)"),
+  Observaciones = c(sum(ocup & corr$pp3e_tot == 999), sum(ocup & corr$pp3e_tot == 0),
+                    sum(ocup & corr$p21 == 0 & between(corr$pp3e_tot, 1, 998)))),
+  caption = "Muestra de 25 a 55 años")
+
+limpio <- corr |> mutate(salario = ifelse(p21 > 0 & pp3e_tot < 999, salario, NA))
+ok_l <- !is.na(limpio$grupo_c)
+mostrar(data.frame(Grupo = grupos, Corregido = as.vector(c_t3),
+  Sin_codigos_especiales = as.vector(media(limpio$salario[ok_l], limpio$grupo_c[ok_l], limpio$pondera[ok_l]))),
+  "Tabla 3: sensibilidad a excluir horas = 999 e ingreso 0", 2)
+```
+
+::: nota
+El `.do` trata 999 horas como horas trabajadas y un ingreso 0 como salario 0. La consigna no dice cómo tratarlos, por eso se muestran como sensibilidad y no como error.
+:::
+
+# Resumen de discrepancias
+
+| Dónde | Tipo | Detalle |
+|---|---|---|
+| `educacion_salario.do`, 3.b | Código | `\|` en lugar de `&`: no filtra por edad. Afecta Tablas 1, 2, 3, 4 y 6. |
+| `educacion_salario.do`, 3.f | Código | Media sin ponderar, contra la consigna. |
+| Tabla 1 | Código vs PDF | El PDF muestra medias ponderadas que el `.do` no produce. |
+| Texto Tabla 1 | Interpretación | El salario no crece en todos los niveles. |
+| Texto Tabla 2 | Interpretación | La tasa de ocupación no es monótona. |
+| Texto Tabla 6 | Interpretación | Cuyo también es la mayor en "Semi / No Calificados". |
+| Tablas 2 a 6 | Cifras | Coinciden con la réplica del código. |
+
+```{r sesion}
+sessionInfo()
+```
